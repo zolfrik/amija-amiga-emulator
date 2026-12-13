@@ -21,12 +21,12 @@
 package io.github.zolfrik.amija.input;
 
 /**
- * Function of the keyboard-emulated joystick: the four directions plus the fire button, and
- * the CD32 pad's other six buttons. Each one has a host key, configurable per port (see
- * {@link JoystickKeyMap}).
+ * Function of the keyboard-emulated joystick: the four directions, the fire button, the
+ * second button (pin 9, the CD32 pad's blue) and the CD32 pad's other five buttons. Each one
+ * has a host key, configurable per port (see {@link JoystickKeyMap}).
  *
- * <p>The CD32 functions act only while the port holds a CD32 pad: on any other device their
- * keys are left to the Amiga keyboard.
+ * <p>The CD32-only functions act only while the port holds a CD32 pad: on any other device
+ * their keys are left to the Amiga keyboard.
  *
  * <p>The declaration order is the one in which the entries appear in the key configuration
  * popup.
@@ -62,8 +62,8 @@ public enum JoystickAction {
         this.cd32Button = cd32Button;
     }
 
-    /** True for the CD32 pad's buttons other than fire (red). */
-    public boolean isCd32() { return cd32Button != -1; }
+    /** True for the buttons that exist only on a CD32 pad: all but fire and blue. */
+    public boolean isCd32() { return cd32Button >= 0; }
 
     /**
      * The CD32 button driven: {@link #CD32_BUTTON2} for blue, otherwise one of

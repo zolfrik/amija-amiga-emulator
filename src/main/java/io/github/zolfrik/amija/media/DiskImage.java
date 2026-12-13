@@ -20,6 +20,8 @@
 
 package io.github.zolfrik.amija.media;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
@@ -31,6 +33,7 @@ import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 /**
  * The image of a physical Amiga floppy.
@@ -150,19 +153,87 @@ public final class DiskImage implements AutoCloseable {
     private final int[] adfSectorMfmScratch;
     private long cyclesSinceLastFlush = 0L;
     private volatile boolean closed = false;
+    /** The file the dirty tracks are written back to; null when nothing is written back. */
+    private final Backing backing;
+
+    /** What an image writes its dirty tracks back to. */
+    private interface Backing {
+        void write(DiskImage img) throws IOException;
+
+        void arm(DiskImage img);
+
+        void disarm();
+    }
+
     /**
-     * Safety net that flushes when the process dies. It is registered <b>lazily</b>, at the
-     * first dirty track ({@link #markDirty}), not in the constructor.
+     * The file behind a writable image, and the safety net that flushes it when the process
+     * dies.
      *
-     * <p>A registered hook is a live GC root for the whole life of the JVM, removed only by
-     * {@link #close()}. Registered for EVERY image, read-only ones and IPFs included (which
-     * can never get dirty), every machine torn down without ejecting its disks would leave
-     * up to four hooks behind, and with them the whole {@code DiskImage}. Over a whole
-     * collection (the game sweep boots one instance per file) that is hundreds of MB that
-     * never come back. Lazily, the hook exists only when there is something to save.
+     * <p>The net is registered <b>lazily</b>, at the first dirty track ({@link #markDirty}),
+     * not in the constructor. A registered hook is a live GC root for the whole life of the
+     * JVM, removed only by {@link #close()}. Registered for EVERY image, read-only ones and
+     * IPFs included (which can never get dirty), every machine torn down without ejecting its
+     * disks would leave up to four hooks behind, and with them the whole {@code DiskImage}.
+     * Over a whole collection (the game sweep boots one instance per file) that is hundreds of
+     * MB that never come back. Lazily, the hook exists only when there is something to save.
      * {@code Amija.shutdownMachine()} closes the four drives.
      */
-    private Thread shutdownHook;
+    private static final class FileBacking implements Backing {
+        private final Path path;
+        private Thread shutdownHook;
+
+        FileBacking(Path path) {
+            this.path = path;
+        }
+
+        /** Writes the dirty tracks of {@code img} to the file. */
+        @Override
+        public void write(DiskImage img) throws IOException {
+            try (RandomAccessFile raf = new RandomAccessFile(path.toFile(), "rw")) {
+                for (int t = 0; t < img.dirtyTracks.length; t++) {
+                    if (!img.dirtyTracks[t]) continue;
+                    if (img.format == Format.EXT2) {
+                        // The track's entry in the table, then its whole space.
+                        int entry = 12 + t * 12;
+                        raf.seek(entry);
+                        raf.write(img.sectorData, entry, 12);
+                        raf.seek(img.trackOffset[t]);
+                        raf.write(img.sectorData, img.trackOffset[t], img.trackSpace[t]);
+                        img.dirtyTracks[t] = false;
+                        continue;
+                    }
+                    int fileOffset = img.trackOffset[t];
+                    raf.seek(fileOffset);
+                    raf.write(img.sectorData, fileOffset, img.sectorsPerTrack * SECTOR_SIZE);
+                    img.dirtyTracks[t] = false;
+                }
+            }
+        }
+
+        /** Registers the safety net for {@code img}. Idempotent. */
+        @Override
+        public void arm(DiskImage img) {
+            if (shutdownHook != null) return;
+            Thread hook = new Thread(img::flushQuietly, "DiskImage-flush-" + path.getFileName());
+            try {
+                Runtime.getRuntime().addShutdownHook(hook);
+                shutdownHook = hook;
+            } catch (IllegalStateException ignored) {
+                // JVM already shutting down: close() makes the final flush anyway, and if it
+                // does not come there is nobody left to register anything.
+            }
+        }
+
+        /** Removes the safety net. */
+        @Override
+        public void disarm() {
+            if (shutdownHook != null) {
+                try { Runtime.getRuntime().removeShutdownHook(shutdownHook); }
+                catch (IllegalStateException ignored) {} // JVM already shutting down
+                shutdownHook = null;
+            }
+        }
+    }
 
     // =========================================================================
     // Factory methods
@@ -209,13 +280,76 @@ public final class DiskImage implements AutoCloseable {
         ImageBytes image = isZip ? readZippedDiskImage(path, zipEntryIndex)
                                  : new ImageBytes(name, Files.readAllBytes(path));
         byte[] raw = image.raw;
-        Format format = image.name.endsWith(".ipf") || isIpfMagic(raw) ? Format.IPF
-                      : hasMagic(raw, EXT2_MAGIC) ? Format.EXT2
-                      : hasMagic(raw, EXT1_MAGIC) ? Format.EXT1
-                      : Format.ADF;
+        Format format = formatOf(image.name, raw);
         // A plain ADF and a UAE-1ADF outside a zip are written back.
-        boolean writable = format == Format.ADF || format == Format.EXT2;
-        return new DiskImage(path, format, raw, isZip || !writable || forceReadOnly);
+        boolean readOnly = isZip || !isWritable(format) || forceReadOnly;
+        return new DiskImage(path, format, raw, readOnly, readOnly ? null : new FileBacking(path));
+    }
+
+    /**
+     * A disk image held only in memory, with no file behind it: {@code name} decides the
+     * format as a file name would. The formats that can be written take the Amiga's writes,
+     * which stay in memory; {@link #isDirty()} tells whether there are any to save.
+     */
+    public static DiskImage fromBytes(String name, byte[] raw) throws IOException {
+        return fromBytes(name, raw, false);
+    }
+
+    /** As {@link #fromBytes(String, byte[])}; {@code forceReadOnly} refuses every write. */
+    public static DiskImage fromBytes(String name, byte[] raw, boolean forceReadOnly)
+            throws IOException {
+        Format format = formatOf(name.toLowerCase(), raw);
+        return new DiskImage(null, format, raw, forceReadOnly || !isWritable(format), null);
+    }
+
+    /** A disk taken out of a zip: its name inside the archive and its bytes. */
+    public static final class ZippedDisk {
+        public final String name;
+        public final byte[] raw;
+
+        ZippedDisk(String name, byte[] raw) {
+            this.name = name;
+            this.raw = raw;
+        }
+    }
+
+    /**
+     * The disks (.adf/.ipf) of a zip held in memory, in the order they go into the drives:
+     * the same order as {@link #zipDiskOrder} gives for a zip on file. A zipped disk is
+     * read-only, as it is from a file ({@link #fromBytes(String, byte[], boolean)}).
+     */
+    public static java.util.List<ZippedDisk> zipDisks(byte[] zip) throws IOException {
+        var disks = new java.util.ArrayList<ZippedDisk>();
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zip))) {
+            for (ZipEntry entry; (entry = in.getNextEntry()) != null; ) {
+                if (!isDiskEntry(entry)) continue;
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                disks.add(new ZippedDisk(entry.getName(), out.toByteArray()));
+            }
+        }
+        if (disks.isEmpty()) throw new IOException("ZIP: no .adf or .ipf file");
+        int[] order = bootFirst(disks.size(), i -> {
+            ZippedDisk d = disks.get(i);
+            try (DiskImage image = fromBytes(d.name, d.raw, true)) {
+                return image.isBootable();
+            }
+        });
+        var ordered = new java.util.ArrayList<ZippedDisk>(disks.size());
+        for (int i : order) ordered.add(disks.get(i));
+        return ordered;
+    }
+
+    private static Format formatOf(String lowerName, byte[] raw) {
+        return lowerName.endsWith(".ipf") || isIpfMagic(raw) ? Format.IPF
+             : hasMagic(raw, EXT2_MAGIC) ? Format.EXT2
+             : hasMagic(raw, EXT1_MAGIC) ? Format.EXT1
+             : Format.ADF;
+    }
+
+    private static boolean isWritable(Format format) {
+        return format == Format.ADF || format == Format.EXT2;
     }
 
     // -------------------------------------------------------------------------
@@ -289,10 +423,27 @@ public final class DiskImage implements AutoCloseable {
      */
     public static int[] zipDiskOrder(Path zipPath) throws IOException {
         int count = listZipDiskEntries(zipPath).size();
+        return bootFirst(count, i -> {
+            try (DiskImage image = open(zipPath, true, i)) {
+                return image.isBootable();
+            }
+        });
+    }
+
+    /** Whether the {@code i}-th disk of a set boots. */
+    private interface BootTest {
+        boolean bootable(int i) throws IOException;
+    }
+
+    /**
+     * The disk indices of a set of {@code count}, the first bootable one first and the
+     * others in their order; the set's own order when none boots.
+     */
+    private static int[] bootFirst(int count, BootTest test) {
         int boot = 0;
         for (int i = 0; i < count; i++) {
-            try (DiskImage image = open(zipPath, true, i)) {
-                if (image.isBootable()) { boot = i; break; }
+            try {
+                if (test.bootable(i)) { boot = i; break; }
             } catch (IOException | RuntimeException ignored) {
                 // Unreadable disk: not a boot candidate, go on.
             }
@@ -373,9 +524,10 @@ public final class DiskImage implements AutoCloseable {
     // Constructor (private)
     // =========================================================================
 
-    private DiskImage(Path filePath, Format format, byte[] raw, boolean readOnly)
-            throws IOException {
+    private DiskImage(Path filePath, Format format, byte[] raw, boolean readOnly,
+                      Backing backing) throws IOException {
         this.filePath = filePath;
+        this.backing = backing;
         this.format   = format;
         this.readOnly = readOnly;
 
@@ -423,7 +575,7 @@ public final class DiskImage implements AutoCloseable {
         adfSectorMfmScratch = new int[545];
 
         dirtyTracks = new boolean[tracks];
-        // The shutdown hook is NOT registered here: see the shutdownHook field.
+        // The shutdown hook is NOT registered here: see FileBacking.
     }
 
     // =========================================================================
@@ -876,7 +1028,7 @@ public final class DiskImage implements AutoCloseable {
      * tracks every {@value #FLUSH_INTERVAL_CYCLES} cycles (~5 s PAL).
      */
     public void tickCycles(long cycles) {
-        if (!anyDirty || readOnly) return;
+        if (!anyDirty || backing == null) return;
         cyclesSinceLastFlush += cycles;
         if (cyclesSinceLastFlush >= FLUSH_INTERVAL_CYCLES) {
             cyclesSinceLastFlush = 0L;
@@ -886,30 +1038,12 @@ public final class DiskImage implements AutoCloseable {
 
     /**
      * Writes only the dirty tracks to disk through random access to the file, without
-     * rewriting the whole image. Idempotent.
+     * rewriting the whole image. Idempotent; nothing to do for an image with no file.
      */
     public synchronized void flush() throws IOException {
-        if (!anyDirty || readOnly || closed) return;
+        if (!anyDirty || backing == null || closed) return;
         if (format != Format.ADF && format != Format.EXT2) return;
-        try (RandomAccessFile raf = new RandomAccessFile(filePath.toFile(), "rw")) {
-            for (int t = 0; t < dirtyTracks.length; t++) {
-                if (!dirtyTracks[t]) continue;
-                if (format == Format.EXT2) {
-                    // The track's entry in the table, then its whole space.
-                    int entry = 12 + t * 12;
-                    raf.seek(entry);
-                    raf.write(sectorData, entry, 12);
-                    raf.seek(trackOffset[t]);
-                    raf.write(sectorData, trackOffset[t], trackSpace[t]);
-                    dirtyTracks[t] = false;
-                    continue;
-                }
-                int fileOffset = trackOffset[t];
-                raf.seek(fileOffset);
-                raf.write(sectorData, fileOffset, sectorsPerTrack * SECTOR_SIZE);
-                dirtyTracks[t] = false;
-            }
-        }
+        backing.write(this);
         anyDirty = false;
     }
 
@@ -925,11 +1059,7 @@ public final class DiskImage implements AutoCloseable {
             // dirty tracks the periodic flush had not written yet.
             flush();
             closed = true;
-            if (shutdownHook != null) {
-                try { Runtime.getRuntime().removeShutdownHook(shutdownHook); }
-                catch (IllegalStateException ignored) {} // JVM already shutting down
-                shutdownHook = null;
-            }
+            if (backing != null) backing.disarm();
         }
     }
 
@@ -947,20 +1077,12 @@ public final class DiskImage implements AutoCloseable {
 
     /**
      * Registers the flush safety net at the first dirty track. Idempotent; does nothing on
-     * a read-only, non-ADF or closed image, where there is nothing to save. See the
-     * {@link #shutdownHook} field.
+     * an image with no file or a closed one, where there is nothing to save. See
+     * {@link FileBacking}.
      */
     private void armShutdownHook() {
-        if (shutdownHook != null || closed || readOnly) return;
-        Thread hook = new Thread(this::flushQuietly,
-                                 "DiskImage-flush-" + filePath.getFileName());
-        try {
-            Runtime.getRuntime().addShutdownHook(hook);
-            shutdownHook = hook;
-        } catch (IllegalStateException ignored) {
-            // JVM already shutting down: close() makes the final flush anyway, and if it
-            // does not come there is nobody left to register anything.
-        }
+        if (backing == null || closed) return;
+        backing.arm(this);
     }
 
     // =========================================================================
@@ -971,7 +1093,17 @@ public final class DiskImage implements AutoCloseable {
     public boolean isReadOnly()         { return readOnly; }
     public boolean isDirty()            { return anyDirty; }
     public int     getSectorsPerTrack() { return sectorsPerTrack; }
+    /** The file behind the image; {@code null} for one held only in memory ({@link #fromBytes}). */
     public Path    getFilePath()        { return filePath; }
+
+    /**
+     * A copy of the image as its file holds it, the Amiga's writes included; {@code null}
+     * for the formats that are never written (IPF, the read-only extended ADF).
+     */
+    public synchronized byte[] fileBytes() {
+        if (format != Format.ADF && format != Format.EXT2) return null;
+        return sectorData.clone();
+    }
 
     // =========================================================================
     // Validation

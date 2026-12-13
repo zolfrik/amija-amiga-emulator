@@ -30,7 +30,7 @@ import java.nio.ByteBuffer;
  * ({@code docs/remote-play-plan.md} section 4.2).
  *
  * <h2>Where it is taken, and why there</h2>
- * In {@code JavaSoundAudioOutput} the chunk is already converted to S16LE and has already been
+ * In {@code AudioOutput} the chunk is already converted to S16LE and has already been
  * through the RC filter and, if on, the LED filter. Taking it an instant before
  * {@code line.write()} costs nothing, is <b>off the emulation thread</b>, and lets the guest
  * hear <b>exactly</b> what the host hears, not a reconstruction resembling it.

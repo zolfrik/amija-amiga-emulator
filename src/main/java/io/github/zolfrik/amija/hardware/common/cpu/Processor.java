@@ -51,4 +51,13 @@ public interface Processor {
 
     /** True between two instructions, with no bus activity of the processor in flight. */
     boolean isAtInstructionBoundary();
+
+    /**
+     * {@code length} bytes of memory from {@code address} were written by a board working on
+     * behalf of the running program (the host-side boards: hard disk controller, AmiJa bridge,
+     * graphics board). Such a write is part of the program's own operation, so the processor
+     * keeps no stale copy of those bytes in its data cache. Processors without one ignore it.
+     */
+    default void hostWrote(int address, int length) {
+    }
 }

@@ -24,7 +24,7 @@ import io.github.zolfrik.amija.hardware.common.CIAPinSet;
 import io.github.zolfrik.amija.hardware.common.MOS8520;
 import io.github.zolfrik.amija.input.AmigaKeyTarget;
 
-import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.Deque;
 
 /**
@@ -231,7 +231,7 @@ public class Keyboard implements AmigaKeyTarget {
 
     /** FIFO of keycodes to transmit (format: rawKeyNum<<1 | upFlag).
      *  Accessed by two threads (MasterClock and the Swing EDT): it must be thread-safe. */
-    private final Deque<Integer> keyQueue = new ConcurrentLinkedDeque<>();
+    private final Deque<Integer> keyQueue = new LinkedBlockingDeque<>();
 
 
     /** State of the modifier keys, to detect CTRL+AMIGA+AMIGA.
@@ -282,10 +282,14 @@ public class Keyboard implements AmigaKeyTarget {
      * @param rawKeyNum raw key number (7 bits), see the KEY_* constants
      */
     public void pressKey(int rawKeyNum) {
-        if (updateModifiers(rawKeyNum, true)) return;   // reset in progress: no transmission
+        if (updateModifiers(rawKeyNum, true)) {   // reset in progress: no transmission
+            hostEvent = true;
+            return;
+        }
         // Keycode format: {upFlag=0, rawKeyNum[6:0]}; bit rotation applied in beginTransmit
         int keycode = rawKeyNum & 0x7F;
         keyQueue.addLast(keycode);
+        hostEvent = true;
         // drainQueueIfIdle() is NOT called here: see the threading note in
         // drainQueueIfIdle(). Queueing is the only thread-safe operation.
     }
@@ -296,10 +300,14 @@ public class Keyboard implements AmigaKeyTarget {
      * @param rawKeyNum raw key number (7 bits), see the KEY_* constants
      */
     public void releaseKey(int rawKeyNum) {
-        if (updateModifiers(rawKeyNum, false)) return;  // reset in progress: no transmission
+        if (updateModifiers(rawKeyNum, false)) {   // reset in progress: no transmission
+            hostEvent = true;
+            return;
+        }
         // Keycode format: {upFlag=1, rawKeyNum[6:0]}; bit rotation applied in beginTransmit
         int keycode = (rawKeyNum & 0x7F) | 0x80;
         keyQueue.addLast(keycode);
+        hostEvent = true;
         // drainQueueIfIdle() is NOT called here: see the threading note in
         // drainQueueIfIdle(). Queueing is the only thread-safe operation.
     }
@@ -384,6 +392,73 @@ public class Keyboard implements AmigaKeyTarget {
     // =========================================================================
     // Main tick: called every frame or for every group of cycles
     // =========================================================================
+
+    /**
+     * Set by every key event, on whatever thread delivers it: the keyboard must be ticked at
+     * the next E clock even if it had announced a longer rest.
+     */
+    private transient volatile boolean hostEvent = false;
+
+    /** A key event arrived since the last call. */
+    public boolean takeHostEvent() {
+        if (!hostEvent) return false;
+        hostEvent = false;
+        return true;
+    }
+
+    /**
+     * How many of the next ticks of {@code cycles} only let time pass, as long as KDAT does not
+     * change and no key event arrives. {@link #skipTicks} performs them all at once.
+     */
+    public int quietTicks(int cycles) {
+        if (kbResetAsserted || resetComboHeld || !resetArmed) return 0;
+        switch (state) {
+            case IDLE:
+                return keyQueue.isEmpty() ? Integer.MAX_VALUE : 0;
+            case SYNC_WAIT:
+                if (!pins.getSpPin().getPinState()) return 0;
+                return ticksBefore(timer, cycles);
+            case SELF_TEST:
+            case WAIT_AFTER_PULSE:
+            case WAIT_BEFORE_FE:
+                return ticksBefore(timer, cycles);
+            case SENDING_BYTE:
+                return ticksBefore(PHASE_CYCLES - sendTickCounter, cycles);
+            case WAITING_FOR_ACK:
+                if (ackReceived || !lastSpState || !pins.getSpPin().getPinState()) return 0;
+                return ticksBefore(ACK_TIMEOUT - ackTimer, cycles);
+            default:
+                return 0;
+        }
+    }
+
+    /** How many whole ticks fit before {@code remaining} cycles have elapsed. */
+    private static int ticksBefore(long remaining, int cycles) {
+        return remaining <= 0 ? 0 : (int) ((remaining - 1) / cycles);
+    }
+
+    /** Performs {@code n} ticks of {@code cycles}, no more than {@link #quietTicks} said. */
+    public void skipTicks(int n, int cycles) {
+        final int elapsed = n * cycles;
+        switch (state) {
+            case SELF_TEST:
+            case SYNC_WAIT:
+            case WAIT_AFTER_PULSE:
+            case WAIT_BEFORE_FE:
+                timer -= elapsed;
+                break;
+            case SENDING_BYTE:
+                sendTickCounter += elapsed;
+                break;
+            case WAITING_FOR_ACK:
+                ackTimer += elapsed;
+                break;
+            default:
+                break;
+        }
+        ackLowCycles = 0;
+        lastSpState  = true;
+    }
 
     public void tick(int cycles) {
         // CTRL+AMIGA+AMIGA reset: while /KBRST is low the keyboard is silent (lines

@@ -53,7 +53,7 @@ public record AudioBlockHeader(long sampleIndex, int format, int frames) {
     /** 4:1 IMA ADPCM: a quarter of the bandwidth, every block independent (section 15.5). */
     public static final int FORMAT_ADPCM = 2;
 
-    /** Samples per channel in a block: the chunk of {@code JavaSoundAudioOutput}. */
+    /** Samples per channel in a block: the chunk of {@code AudioOutput}. */
     public static final int FRAMES_PER_BLOCK = 1024;
 
     /** Safety cap: nobody produces a block longer than this. */

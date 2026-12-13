@@ -159,8 +159,29 @@ public final class KickstartImage {
         return of(raw, file);
     }
 
-    /** Variant working on bytes already in memory. {@code source} may be null. */
+    /**
+     * Variant working on bytes already in memory. {@code source} may be null; an encrypted
+     * image looks for its key next to it and in the app home.
+     */
     public static KickstartImage of(byte[] raw, Path source) throws IOException {
+        return normalise(raw, source, () -> findRomKey(source));
+    }
+
+    /**
+     * Variant for bytes with no file behind them: an encrypted image takes its key from
+     * {@code romKey}, and without one it is refused.
+     */
+    public static KickstartImage ofBytes(byte[] raw, byte[] romKey) throws IOException {
+        return normalise(raw, null, () -> nonEmpty(romKey));
+    }
+
+    /** Where the key of an encrypted image comes from. */
+    private interface RomKeySource {
+        byte[] key() throws IOException;
+    }
+
+    private static KickstartImage normalise(byte[] raw, Path source, RomKeySource keys)
+            throws IOException {
         if (raw == null || raw.length == 0) {
             throw new UnsupportedRomException("the file is empty");
         }
@@ -170,7 +191,7 @@ public final class KickstartImage {
 
         // 1. Cloanto encrypted images: without rom.key there is nothing to do.
         if (startsWith(work, CLOANTO_MAGIC)) {
-            byte[] key = findRomKey(source);
+            byte[] key = keys.key();
             if (key == null) {
                 throw new UnsupportedRomException(
                         "Cloanto encrypted image: the file '" + ROM_KEY_FILE

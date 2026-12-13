@@ -37,6 +37,8 @@ shaders/Mega_Bezel_Packs/*
 # L'eccezione è per il singolo file e non allenta la regola sopra, che serve
 # a impedire che una ROM Commodore finisca qui per sbaglio.
 !src/main/resources/rom/amija.rom
+!src/main/resources/bridge/bridge.rom
+!src/main/resources/rtg/rtgcard.rom
 *.adf
 *.ipf
 *.hdf

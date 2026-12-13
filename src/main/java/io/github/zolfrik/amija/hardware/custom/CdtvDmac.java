@@ -1318,10 +1318,10 @@ public final class CdtvDmac implements AutoConfigDevice {
     }
 
     /**
-     * Steps the drive to colour clock {@code cck}: the player changes buffer, and with it the
-     * drive refills, reports its status and queues subchannel frames, in the colour clock that
-     * holds that instant; every {@value #SUBCODE_CYCLES} colour clocks the next subchannel
-     * byte is offered (SBCP).
+     * Steps the drive to colour clock {@code cck}, the one {@link #nextTickCck} says: the
+     * player changes buffer, and with it the drive refills, reports its status and queues
+     * subchannel frames, in the colour clock that holds that instant; every
+     * {@value #SUBCODE_CYCLES} colour clocks the next subchannel byte is offered (SBCP).
      */
     public void tick(long cck) {
         if (player != null) {
@@ -1332,6 +1332,16 @@ public final class CdtvDmac implements AutoConfigDevice {
             subcodeEventCck = -1;
             subcodeInterrupt();
         }
+    }
+
+    /**
+     * The colour clock in which {@link #tick} next has something to do, {@link Long#MAX_VALUE}
+     * for none. It comes nearer only with an access to the registers or with {@link #hsync}.
+     */
+    public long nextTickCck() {
+        final long next = player == null ? Long.MAX_VALUE : player.nextEventUnits();
+        final long cck = next == Long.MAX_VALUE ? next : next / CddaPlayer.UNITS_PER_CCK;
+        return subcodeEventCck >= 0 ? Math.min(cck, subcodeEventCck) : cck;
     }
 
     private void subcodeInterrupt() {

@@ -39,8 +39,18 @@ public final class WindowsPowerShell {
     }
 
     /** The script as {@code -EncodedCommand} wants it: UTF-16LE in Base64. */
-    static String encode(String script) {
+    public static String encode(String script) {
         return Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE));
+    }
+
+    /** The system's PowerShell, by absolute path. */
+    public static java.nio.file.Path executable() {
+        return WindowsFirewall.powershell();
+    }
+
+    /** A PowerShell single-quoted literal: the only escape is doubling the quote. */
+    public static String literal(String s) {
+        return WindowsFirewall.psLiteral(s);
     }
 
     /**

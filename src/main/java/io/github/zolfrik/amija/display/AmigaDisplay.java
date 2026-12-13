@@ -20,6 +20,7 @@
 
 package io.github.zolfrik.amija.display;
 
+import io.github.zolfrik.amija.hardware.common.FrameSink;
 import io.github.zolfrik.amija.common.AppHome;
 import io.github.zolfrik.amija.hardware.custom.FloppyDrive;
 import io.github.zolfrik.amija.hardware.custom.VideoMode;
@@ -35,13 +36,16 @@ import java.awt.BasicStroke;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Container;
 import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GraphicsDevice;
+import java.awt.GraphicsConfiguration;
 import java.awt.GraphicsEnvironment;
+import java.awt.Insets;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
@@ -74,7 +78,7 @@ import java.util.function.ObjIntConsumer;
  * non-interlaced mode line doubling is always on. The image is never cropped: the window
  * is the natural viewport.
  */
-public class AmigaDisplay {
+public class AmigaDisplay implements FrameSink {
 
     private static final long DUMP_INTERVAL_MS = 5000;
 
@@ -465,7 +469,7 @@ public class AmigaDisplay {
             dnd = canvas;
         } else {
             // Software (or fallback if the GL backend is not available).
-            lbl = new DisplayPanel(this.videoScale);
+            lbl = new DisplayPanel(this.videoScale, frameWidth, frameHeight);
             lbl.setPreferredSize(contentSize);
             lbl.setOpaque(true);
             lbl.setBackground(Color.BLACK);
@@ -515,8 +519,47 @@ public class AmigaDisplay {
      * (passthrough).
      */
     public void setShaderPreset(java.nio.file.Path preset) {
+        shaderPreset = preset;
         if (glSurface != null) {
             glSurface.setShaderPreset(preset);
+        }
+        rtgShadingChanged();
+    }
+
+    /**
+     * Selects (live) the shader of the graphics board's picture, if the backend is OpenGL:
+     * the chipset picture's own ({@code same}), or {@code preset} ({@code null} = none).
+     */
+    public void setRtgShaderPreset(boolean same, java.nio.file.Path preset) {
+        rtgSameShader = same;
+        rtgShaderPreset = same ? null : preset;
+        if (glSurface != null) {
+            glSurface.setRtgShaderPreset(same, rtgShaderPreset);
+        }
+        rtgShadingChanged();
+    }
+
+    /** Shader presets as last selected; {@code null} = none. */
+    private volatile java.nio.file.Path shaderPreset, rtgShaderPreset;
+    private volatile boolean rtgSameShader = true;
+
+    /**
+     * {@code true} when the graphics board's picture is shown pixel for pixel: no shader
+     * chain on it and a window, which is sized to whole multiples of it. Otherwise it fills
+     * the chipset picture's viewport, as a second source on the same monitor.
+     */
+    private boolean rtgPixelExact() {
+        boolean shaded = glSurface != null
+                && (rtgSameShader ? shaderPreset != null : rtgShaderPreset != null);
+        return !shaded && windowMode == AmigaWindowMode.WINDOWED;
+    }
+
+    private void rtgShadingChanged() {
+        if (glSurface != null) {
+            glSurface.setRtgPixelExact(rtgPixelExact());
+        }
+        if (rtgShownWidth != 0) {
+            SwingUtilities.invokeLater(this::fitWindowToPicture);
         }
     }
 
@@ -574,12 +617,30 @@ public class AmigaDisplay {
      * drawn x{@code scale} with NEAREST_NEIGHBOR, centred, with black around. No
      * intermediate buffer grows with the scaling.
      */
-    private static final class DisplayPanel extends JComponent {
+    static final class DisplayPanel extends JComponent {
         private volatile BufferedImage image;
         private final int scale;
+        /**
+         * The picture is not the chipset's: enlarged by the largest whole factor that fits
+         * the panel, or shrunk when even 1 does not.
+         */
+        private volatile boolean fit;
+        /**
+         * With {@link #fit}: the picture fills instead the rectangle the chipset's picture
+         * takes, {@code viewW x viewH} enlarged by the scale.
+         */
+        private volatile boolean viewport;
+        private final int viewW, viewH;
 
-        DisplayPanel(int scale) {
+        DisplayPanel(int scale, int viewW, int viewH) {
             this.scale = Math.max(1, scale);
+            this.viewW = viewW;
+            this.viewH = viewH;
+        }
+
+        void setFit(boolean fit, boolean viewport) {
+            this.fit = fit;
+            this.viewport = viewport;
         }
 
         void setDisplayImage(BufferedImage image) {
@@ -603,8 +664,26 @@ public class AmigaDisplay {
             if (current == null) {
                 return;
             }
-            int dw = current.getWidth() * scale;
-            int dh = current.getHeight() * scale;
+            int s = scale;
+            if (fit && viewport) {
+                // The chipset's rectangle, enlarged until the picture is shown at least at
+                // its own size and limited to the panel: the rule a window is sized by, so
+                // a panel larger than the window (fullscreen, borderless) shows the same.
+                Dimension d = viewportContentSize(viewW * s, viewH * s,
+                        current.getWidth(), current.getHeight(), getWidth(), getHeight());
+                paintInto(g, current, d.width, d.height);
+                return;
+            }
+            if (fit) {
+                s = Math.max(1, Math.min(getWidth() / current.getWidth(),
+                        getHeight() / current.getHeight()));
+                if (current.getWidth() > getWidth() || current.getHeight() > getHeight()) {
+                    paintShrunk(g, current);
+                    return;
+                }
+            }
+            int dw = current.getWidth() * s;
+            int dh = current.getHeight() * s;
             // Horizontal: centred. If the image is wider than the window the cut is
             // symmetric, consistent with the centring on the DIW done in composition.
             int dx = (getWidth() - dw) / 2;
@@ -616,7 +695,7 @@ public class AmigaDisplay {
             // the screen (Windows limits it and not even setSize forces it), so PAL overscan
             // at 2x (1152 px) on a 1080 panel ends up here.
             int dy = Math.max(0, (getHeight() - dh) / 2);
-            if (scale == 1) {
+            if (s == 1) {
                 g.drawImage(current, dx, dy, null); // no transformation: historical path
                 return;
             }
@@ -626,6 +705,32 @@ public class AmigaDisplay {
             // Amiga pixels would blur, exactly what the option avoids.
             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
                     RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            g2.drawImage(current, dx, dy, dx + dw, dy + dh,
+                    0, 0, current.getWidth(), current.getHeight(), null);
+            if (old != null) {
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, old);
+            }
+        }
+
+        /** A picture larger than the panel, shrunk to fit it with its proportions kept. */
+        private void paintShrunk(Graphics g, BufferedImage current) {
+            double k = Math.min(getWidth() / (double) current.getWidth(),
+                    getHeight() / (double) current.getHeight());
+            paintInto(g, current, (int) (current.getWidth() * k), (int) (current.getHeight() * k));
+        }
+
+        /**
+         * The picture stretched to {@code dw x dh}, bilinear, centred like the chipset's
+         * picture: horizontally always, vertically while it fits, anchored at the top when
+         * it does not.
+         */
+        private void paintInto(Graphics g, BufferedImage current, int dw, int dh) {
+            int dx = (getWidth() - dw) / 2;
+            int dy = Math.max(0, (getHeight() - dh) / 2);
+            Graphics2D g2 = (Graphics2D) g;
+            Object old = g2.getRenderingHint(RenderingHints.KEY_INTERPOLATION);
+            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             g2.drawImage(current, dx, dy, dx + dw, dy + dh,
                     0, 0, current.getWidth(), current.getHeight(), null);
             if (old != null) {
@@ -737,6 +842,16 @@ public class AmigaDisplay {
      * <p>Interlace: the 312 lines of the current field are interleaved with those of the
      * previous field in the persistent {@code interlaceBuffer} (even/odd lines).
      */
+    @Override
+    public void submitFrame(int[] raw, int rawWidth, FrameInfo info, boolean ntsc) {
+        if (rtgShownWidth != 0) {
+            rtgShownWidth = 0;
+            rtgShownHeight = 0;
+            SwingUtilities.invokeLater(this::fitWindowToPicture);
+        }
+        renderFrame(raw, rawWidth, raw.length / rawWidth, info);
+    }
+
     public void renderFrame(int[] rawBuffer, int rawWidth, int rawHeight, FrameInfo frameInfo) {
         if (rawBuffer == null) {
             return;
@@ -828,6 +943,160 @@ public class AmigaDisplay {
         refresh();
     }
 
+    /** Size of the graphics board's picture being shown; 0 x 0 while the chipset's is. */
+    private volatile int rtgShownWidth, rtgShownHeight;
+
+    /**
+     * Sizes a window to the picture it shows (EDT). The chipset's picture has the window
+     * made at construction. The graphics board's picture is enlarged by the largest whole
+     * factor that keeps it within that window, at least 1, so a large screen mode makes the
+     * window grow; the window never exceeds the usable area of its screen, where the
+     * picture is shrunk instead. The window keeps its centre, moved only to stay on screen.
+     * Fullscreen and borderless windows already fill the screen and are left as they are.
+     */
+    private void fitWindowToPicture() {
+        if (frame == null || windowMode != AmigaWindowMode.WINDOWED) {
+            return;
+        }
+        int cw = windowWidth * videoScale;
+        int ch = windowHeight * videoScale;
+        int w = rtgShownWidth;
+        int h = rtgShownHeight;
+        Dimension target;
+        if (w <= 0 || h <= 0) {
+            target = new Dimension(cw, ch);
+        } else {
+            GraphicsConfiguration gc = frame.getGraphicsConfiguration();
+            Rectangle usable = gc.getBounds();
+            Insets screen = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+            Insets border = frame.getInsets();
+            int maxW = usable.width - screen.left - screen.right - border.left - border.right;
+            int maxH = usable.height - screen.top - screen.bottom - border.top - border.bottom;
+            target = rtgPixelExact()
+                    ? boardContentSize(cw, ch, w, h, maxW, maxH)
+                    : viewportContentSize(cw, ch, w, h, maxW, maxH);
+        }
+        Container content = frame.getContentPane();
+        if (target.equals(content.getPreferredSize()) && target.equals(content.getSize())) {
+            return;
+        }
+        Rectangle before = frame.getBounds();
+        content.setPreferredSize(target);
+        frame.pack();
+        Rectangle after = frame.getBounds();
+        GraphicsConfiguration gc = frame.getGraphicsConfiguration();
+        Rectangle area = gc.getBounds();
+        Insets screen = Toolkit.getDefaultToolkit().getScreenInsets(gc);
+        int left = area.x + screen.left;
+        int top = area.y + screen.top;
+        int right = area.x + area.width - screen.right;
+        int bottom = area.y + area.height - screen.bottom;
+        int x = before.x + (before.width - after.width) / 2;
+        int y = before.y + (before.height - after.height) / 2;
+        x = Math.max(left, Math.min(x, right - after.width));
+        y = Math.max(top, Math.min(y, bottom - after.height));
+        frame.setLocation(x, y);
+    }
+
+    /**
+     * The window content for a graphics board picture of {@code w x h}: enlarged by the
+     * largest whole factor that keeps it within the chipset's content {@code cw x ch}, at
+     * least 1, then limited to {@code maxW x maxH}.
+     */
+    static Dimension boardContentSize(int cw, int ch, int w, int h, int maxW, int maxH) {
+        int k = Math.max(1, Math.min(cw / w, ch / h));
+        return new Dimension(Math.max(1, Math.min(w * k, maxW)), Math.max(1, Math.min(h * k, maxH)));
+    }
+
+    /**
+     * The window content for a graphics board picture of {@code w x h} that fills the
+     * chipset picture's viewport: the chipset's content {@code cw x ch}, enlarged with its
+     * proportions until the picture is shown at least at its own size, then shrunk with its
+     * proportions to fit {@code maxW x maxH}.
+     */
+    static Dimension viewportContentSize(int cw, int ch, int w, int h, int maxW, int maxH) {
+        double s = Math.max(1.0, Math.max(w / (double) cw, h / (double) ch));
+        s = Math.min(s, Math.min(maxW / (double) cw, maxH / (double) ch));
+        return new Dimension(Math.max(1, (int) Math.round(cw * s)),
+                Math.max(1, (int) Math.round(ch * s)));
+    }
+
+    /** Canvases of the graphics board's picture, reused like {@link #livePool}. */
+    private BufferedImage[] rtgPool;
+    private int rtgPoolIdx;
+
+    /**
+     * Shows a frame of the graphics board: {@code rgb} holds {@code w x h} pixels, $RRGGBB,
+     * shown at that resolution in place of the chipset's picture. The software renderer
+     * draws the overlays into the picture; the OpenGL one draws them after the shader chain.
+     */
+    @Override
+    public void submitRtgFrame(int[] rgb, int w, int h) {
+        if (rgb == null || w <= 0 || h <= 0) {
+            return;
+        }
+        if (fpsOverlayEnabled) {
+            updateFps();
+        }
+        if (w != rtgShownWidth || h != rtgShownHeight) {
+            rtgShownWidth = w;
+            rtgShownHeight = h;
+            SwingUtilities.invokeLater(this::fitWindowToPicture);
+        }
+        synchronized (imageLock) {
+            if (backImage == null || backImage.getWidth() != w || backImage.getHeight() != h) {
+                backImage  = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+                backPixels = ((DataBufferInt) backImage.getRaster().getDataBuffer()).getData();
+            }
+            System.arraycopy(rgb, 0, backPixels, 0, w * h);
+            BufferedImage shown    = backImage;
+            int[]         shownPix = backPixels;
+            backImage  = image;
+            backPixels = pixels;
+            image  = shown;
+            pixels = shownPix;
+            width  = w;
+            height = h;
+        }
+        if ((label == null && glSurface == null) || frame == null || dragOverlayActive) {
+            return;
+        }
+        if (glSurface != null) {
+            glSurface.presentRtg(rgb, w, h, renderGlOverlay());
+            return;
+        }
+        if (rtgPool == null || rtgPool[0].getWidth() != w || rtgPool[0].getHeight() != h) {
+            rtgPool = new BufferedImage[3];
+            for (int i = 0; i < rtgPool.length; i++) {
+                rtgPool[i] = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            }
+            rtgPoolIdx = 0;
+        }
+        BufferedImage canvas = rtgPool[rtgPoolIdx];
+        rtgPoolIdx = (rtgPoolIdx + 1) % rtgPool.length;
+        Graphics2D g = canvas.createGraphics();
+        synchronized (imageLock) {
+            g.drawImage(image, 0, 0, null);
+        }
+        if (rtgPixelExact()) {
+            // Pixel for pixel: the overlays sit in the bottom right corner, at their size.
+            g.translate(w - frameWidth, h - frameHeight);
+        } else {
+            // Stretched over the chipset picture's rectangle: drawn over the whole picture
+            // at its scale, they land where they do on the chipset's.
+            g.scale(w / (double) frameWidth, h / (double) frameHeight);
+        }
+        if (statusLedsEnabled) {
+            drawStatusLeds(g);
+        }
+        if (fpsOverlayEnabled || frameCounterOverlayEnabled) {
+            drawCounters(g);
+        }
+        g.dispose();
+        pendingLiveCanvas = canvas;
+        SwingUtilities.invokeLater(repaintTask);
+    }
+
     /**
      * Copies a line from the raw buffer to the destination buffer. In hires it copies
      * straight. In lores it doubles every pixel (pixel doubling): the lores pixel at index
@@ -914,6 +1183,8 @@ public class AmigaDisplay {
         }
         BufferedImage canvas = pendingLiveCanvas;
         if (canvas != null) {
+            label.setFit(canvas.getWidth() != frameWidth || canvas.getHeight() != frameHeight,
+                    !rtgPixelExact());
             label.setDisplayImage(canvas);
             frame.repaint();
         }

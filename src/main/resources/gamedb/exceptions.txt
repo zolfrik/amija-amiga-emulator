@@ -7,12 +7,15 @@
 #                      "(" or "[", lower case, letters and digits only
 #            hdf       key = title of the image file, as for floppy; a final "*"
 #                      matches every title starting with the rest
-#   setting  cpu=68000|68010|68020   chipset=OCS|ECS|AGA   fastram=<KB>
+#            cd        key = ISO 9660 volume identifier of a CD32 disc, lower case,
+#                      letters and digits only; only fastram and cpu=68020|68030
+#   setting  cpu=68000|68010|68020|68030   chipset=OCS|ECS|AGA   fastram=<KB>
 #            companion=<file>  (hdf: a second image of the package, same folder)
 #
 # An entry applies only in Auto mode and wins over everything Auto derives, the
 # slave's own flags included. Every entry is backed by a bot in the private test
-# suite (sweep/gamedb) that reaches the game's gameplay with that configuration.
+# suite (sweep/gamedb) that reaches the game's gameplay with that configuration; a cd
+# entry by the CD32 bank named with it.
 
 # Floppies
 floppy fifainternationalsoccer fastram=2048   # "insufficient FAST memory" without it
@@ -21,3 +24,15 @@ floppy fifainternationalsoccer fastram=2048   # "insufficient FAST memory" witho
 # builds the A1200 (AmigaConfig.LARGE_HARD_DISK_BYTES); the entries name it for any edition.
 hdf amigavision   chipset=AGA companion=AmigaVision-Saves.hdf   # saves volume next to the system disk
 hdf agsretroarch* chipset=AGA                                   # Amiga Game Selector, RetroArch edition
+
+# Unofficial conversions on their own hard disk image that ask for a fast processor: an A1200
+# with a 68030 and 8 MB of Fast RAM. Backed by vAmigats/aga/UnofficialHdfTest, the image against
+# the oracle with the same machine.
+hdf shinobiaga* chipset=AGA cpu=68030 fastram=8192   # Shinobi AGA (fan conversion, 2026)
+
+# CD32 discs made for an expanded CD32 (cd: the disc's ISO 9660 volume identifier). The
+# CD32 itself stays fixed; the entry adds the Fast RAM board and an accelerator. Backed by
+# vAmigats/cd32/Cd32ExpandedGamesTest, the disc against the oracle with the same board, and with
+# a 68030 by Cd32Expanded030GamesTest.
+cd loom fastram=8192 cpu=68030   # Loom CD32 (fan port, 2026): 8 MB of Fast RAM, a 68030 recommended
+cd zak  fastram=8192 cpu=68030   # Zak McKracken CD32 (fan port, 2026): 8 MB of Fast RAM, a 68030 recommended

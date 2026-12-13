@@ -685,6 +685,34 @@ public class MOS8520 {
         if ((imr & 0x02) != 0) triggerIrq();
     }
 
+    /** The stages a pipeline at rest may hold: the count, the one-shot modes, a waiting SDR. */
+    private static final long RESTING_STAGES = CIACountA0 | CIACountA1 | CIACountA2 | CIACountA3
+            | CIACountB0 | CIACountB1 | CIACountB2 | CIACountB3 | CIAOneShotA0 | CIAOneShotB0
+            | (0x3FL * CIASdrToSsr0);
+
+    /**
+     * How many of the next clocks do nothing but count the running timers, as long as nobody
+     * touches the chip: the pipeline only feeds itself, no pin has a new level, and no timer
+     * reaches its underflow. {@link #skipTicks} performs them all at once.
+     */
+    public int quietTicks() {
+        if ((delay & ~RESTING_STAGES) != 0 || delay != (((delay << 1) & CIADelayMask) | feed)
+                || icrStaged != 0 || (serCounter != 0 && (cra & 0x40) != 0)
+                || pinSet.hasSpecialPinChanges()) {
+            return 0;
+        }
+        int n = Integer.MAX_VALUE;
+        if ((delay & CIACountA3) != 0) n = Math.max(0, counterA - 1);
+        if ((delay & CIACountB3) != 0) n = Math.min(n, Math.max(0, counterB - 1));
+        return n;
+    }
+
+    /** Performs {@code n} clocks, no more than {@link #quietTicks} said. */
+    public void skipTicks(int n) {
+        if ((delay & CIACountA3) != 0) counterA -= n;
+        if ((delay & CIACountB3) != 0) counterB -= n;
+    }
+
     /**
      * Executes one CIA clock cycle (~1 MHz).
      *

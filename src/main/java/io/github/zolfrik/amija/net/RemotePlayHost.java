@@ -20,6 +20,7 @@
 
 package io.github.zolfrik.amija.net;
 
+import io.github.zolfrik.amija.hardware.common.FrameSink;
 import io.github.zolfrik.amija.display.FrameInfo;
 
 import java.io.EOFException;
@@ -72,7 +73,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * the two binds are still independent, and with the ephemeral port (0) TCP chooses the
  * number and UDP must follow: if that number is taken in UDP the whole thing is retried.
  */
-public final class RemotePlayHost implements AutoCloseable {
+public final class RemotePlayHost implements AutoCloseable, FrameSink {
 
     /** Attempts to find a number free in <b>both</b> TCP and UDP, with port 0. */
     private static final int EPHEMERAL_ATTEMPTS = 16;
@@ -446,6 +447,11 @@ public final class RemotePlayHost implements AutoCloseable {
      * <p>If there is no guest it does nothing. If the encoding thread has not yet taken the
      * previous frame, this one is lost, on purpose.
      */
+    @Override
+    public void submitFrame(int[] raw, int rawWidth, FrameInfo info, boolean ntsc) {
+        submitFrame(raw, info);
+    }
+
     public void submitFrame(int[] pixels, FrameInfo info) {
         SpectatorBroadcast b = broadcast;
         if (b != null) {
@@ -539,6 +545,7 @@ public final class RemotePlayHost implements AutoCloseable {
      * harmless for the keys (the difference would be empty) but not for the mouse, where it
      * would cost a useless call at every frame.
      */
+    @Override
     public void applyPendingInput() {
         GuestInputTarget target = inputTarget;
         if (target == null) {

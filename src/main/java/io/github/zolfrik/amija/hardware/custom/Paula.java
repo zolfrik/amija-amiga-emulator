@@ -20,12 +20,13 @@
 
 package io.github.zolfrik.amija.hardware.custom;
 
+import io.github.zolfrik.amija.hardware.common.SeededRandom;
 import io.github.zolfrik.amija.hardware.custom.AbstractAgnus.EventID;
 import io.github.zolfrik.amija.hardware.custom.AbstractAgnus.EventSlot;
 import io.github.zolfrik.amija.audio.AmigaAudioFilter;
 import io.github.zolfrik.amija.audio.AudioRingBuffer;
 import io.github.zolfrik.amija.audio.BlepMixer;
-import io.github.zolfrik.amija.audio.JavaSoundAudioOutput;
+import io.github.zolfrik.amija.audio.AudioOutput;
 import io.github.zolfrik.amija.hardware.common.serial.LoopbackCable;
 import io.github.zolfrik.amija.hardware.common.serial.SerialCable;
 import io.github.zolfrik.amija.input.GamePort;
@@ -250,7 +251,7 @@ public final class Paula implements LoopbackCable.Transmitter {
     private final int[] audDAT = new int[4];
     private final AudioChannel[] audioChannels = new AudioChannel[4];
     private final AudioRingBuffer audioRingBuffer = new AudioRingBuffer();
-    private final JavaSoundAudioOutput audioOutput = new JavaSoundAudioOutput(audioRingBuffer);
+    private final AudioOutput audioOutput = new AudioOutput(audioRingBuffer);
     { audioOutput.setCorrectionSupplier(this::getSampleRateCorrection); }
     private double outputSamplePhase;
     /** Master cycles between the exact instant of the pending output sample and its event. */
@@ -1149,11 +1150,11 @@ public final class Paula implements LoopbackCable.Transmitter {
      * The noise of a floating data line. Random in the GUI; {@code -Damiga.diskseed=<n>}
      * fixes it, like the drives' own generators.
      */
-    private final java.util.Random floatingDataRng = newFloatingDataRng();
+    private final SeededRandom floatingDataRng = newFloatingDataRng();
 
-    private static java.util.Random newFloatingDataRng() {
+    private static SeededRandom newFloatingDataRng() {
         Long seed = Long.getLong("amiga.diskseed");
-        return seed == null ? new java.util.Random() : new java.util.Random(seed * 31 + 0x5EED);
+        return seed == null ? SeededRandom.unseeded() : new SeededRandom(seed * 31 + 0x5EED);
     }
 
     /**
@@ -1859,6 +1860,12 @@ public final class Paula implements LoopbackCable.Transmitter {
             left += akiko.audioLeft() * (2.0f / 32768.0f);
             right += akiko.audioRight() * (2.0f / 32768.0f);
         }
+        final AmijaBridge bridge = agnus != null ? agnus.getBridge() : null;
+        if (bridge != null && bridge.cdDevice() != null) {
+            bridge.syncCdAudio();
+            left += bridge.cdDevice().audioLeft() * (2.0f / 32768.0f);
+            right += bridge.cdDevice().audioRight() * (2.0f / 32768.0f);
+        }
         final CdtvDmac cdtv = agnus != null ? agnus.cdtvDmac() : null;
         if (cdtv != null) {
             cdtv.syncAudio();
@@ -1984,7 +1991,7 @@ public final class Paula implements LoopbackCable.Transmitter {
         }
     }
 
-    /** See {@link JavaSoundAudioOutput#setActiveSupplier}. */
+    /** See {@link AudioOutput#setActiveSupplier}. */
     public void setAudioActiveSupplier(java.util.function.BooleanSupplier supplier) {
         audioOutput.setActiveSupplier(supplier);
     }
@@ -2002,7 +2009,7 @@ public final class Paula implements LoopbackCable.Transmitter {
     }
 
     /** The audio output: its rate, and the hooks for an external device that plays it. */
-    public JavaSoundAudioOutput getAudioOutput() {
+    public AudioOutput getAudioOutput() {
         return audioOutput;
     }
 
@@ -2010,7 +2017,7 @@ public final class Paula implements LoopbackCable.Transmitter {
      * Taps the PCM chunk, already converted and filtered, towards the network
      * (docs/remote-play-plan.md section 4.2). {@code null} removes the tap.
      */
-    public void setPcmTap(JavaSoundAudioOutput.PcmTap tap) {
+    public void setPcmTap(AudioOutput.PcmTap tap) {
         audioOutput.setPcmTap(tap);
     }
 

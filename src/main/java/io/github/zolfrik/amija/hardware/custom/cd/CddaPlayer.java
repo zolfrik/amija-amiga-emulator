@@ -99,10 +99,14 @@ public final class CddaPlayer {
     private boolean initDone;
     private int bufnum;
     private final boolean[] bufOn = new boolean[2];
+    /** The sector each buffer starts with (before the start of the play: its lead-in). */
+    private final int[] bufStart = new int[2];
     private final byte[][] buffers = {new byte[SECTORS_PER_BUFFER * 2352], new byte[SECTORS_PER_BUFFER * 2352]};
 
     // Output stream.
     private boolean streamOn;
+    /** The output stands still (a pause that stops the sound at once, see {@link #hold}). */
+    private boolean held;
     private int streamBuffer = -1;
     private int streamOffset;
     private int streamLength;
@@ -121,12 +125,28 @@ public final class CddaPlayer {
         return lastPos;
     }
 
+    /**
+     * The sector whose sound is being put out; the position read while nothing plays. During
+     * the lead-in of a play it lies before the start.
+     */
+    public int playedPosition() {
+        if (streamOn && streamBuffer >= 0) {
+            return bufStart[streamBuffer] + streamOffset / (FRAMES_PER_BUFFER / SECTORS_PER_BUFFER);
+        }
+        return lastPos;
+    }
+
     /** The status as the Q subchannel reports it; complete and error are reported once. */
     public int takeQStatus() {
         int status = playState;
         if (play > 0 && paused) status = STATUS_PAUSED;
         if (playState == STATUS_PLAY_COMPLETE || playState == STATUS_PLAY_ERROR) playState = STATUS_NO_STATUS;
         return status;
+    }
+
+    /** True while a play runs and is not paused. */
+    public boolean playing() {
+        return play > 0 && !paused;
     }
 
     public short left() {
@@ -189,6 +209,7 @@ public final class CddaPlayer {
      * buffers happen now.
      */
     public boolean play(int startLsn, int endLsn, long now) {
+        held = false;
         if (play != 0) end();
         lastPos = startLsn;
         start = startLsn;
@@ -209,9 +230,30 @@ public final class CddaPlayer {
 
     /** Stops the player; nothing is reported. */
     public void stop() {
+        held = false;
         if (play != 0) end();
         paused = false;
         playState = STATUS_NOT_SUPPORTED;
+    }
+
+    /**
+     * Pauses as a drive whose sound stops at once: the buffered sound waits for the resume
+     * instead of playing out.
+     */
+    public void hold(boolean hold, long now) {
+        if (hold) {
+            advanceTo(now);
+            held = true;
+            sampleLeft = 0;
+            sampleRight = 0;
+            pause(true, now);
+        } else {
+            if (held) {
+                held = false;
+                if (nextSample < now) nextSample = now + UNITS_PER_CCK;
+            }
+            pause(false, now);
+        }
     }
 
     public void pause(boolean pause, long now) {
@@ -238,6 +280,7 @@ public final class CddaPlayer {
                 return;
             }
             if (pos < end && !paused) {
+                bufStart[bufnum] = pos;
                 boolean finish = fill(buffers[bufnum]);
                 if (idleFrames <= 0) lastPos = pos;
                 if (!bufOn[0] && !bufOn[1]) {
@@ -414,13 +457,14 @@ public final class CddaPlayer {
      * {@link Long#MAX_VALUE} while nothing plays.
      */
     public long nextEventUnits() {
-        if (!streamOn) return Long.MAX_VALUE;
+        if (!streamOn || held) return Long.MAX_VALUE;
         if (streamBuffer < 0) return nextSample;
         return nextSample + (long) (streamLength - 1) * sampleUnits;
     }
 
     /** Plays every sample due up to {@code now} (units of 1/512 colour clock). */
     public void advanceTo(long now) {
+        if (held) return;
         while (streamOn && nextSample <= now) {
             long t = nextSample;
             if (streamBuffer < 0) {

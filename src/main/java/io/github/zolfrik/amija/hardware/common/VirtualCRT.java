@@ -23,16 +23,8 @@ package io.github.zolfrik.amija.hardware.common;
 import io.github.zolfrik.amija.hardware.custom.AbstractAgnus;
 import io.github.zolfrik.amija.hardware.custom.AbstractDenise;
 import io.github.zolfrik.amija.hardware.custom.DeniseLineJob;
-import io.github.zolfrik.amija.display.AmigaDisplay;
 import io.github.zolfrik.amija.display.FrameInfo;
-import io.github.zolfrik.amija.net.RemotePlayHost;
-import io.github.zolfrik.amija.net.mister.MisterOutput;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferInt;
-import java.io.File;
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.locks.LockSupport;
@@ -40,7 +32,7 @@ import java.util.concurrent.locks.LockSupport;
 /**
  * The whole PAL raster of the Amiga, overscan included. No crop and no processing: every
  * raw pixel Denise produces is written straight into the framebuffer. The viewport logic
- * belongs to AmigaDisplay.
+ * belongs to the {@link FrameSink} that shows the frame.
  *
  * <p><b>The output stage runs behind the beam.</b> At the end of every line the emulation
  * thread only captures it ({@link AbstractDenise#captureLine}) and hands it over; the
@@ -62,32 +54,25 @@ public final class VirtualCRT {
 
     private final AbstractAgnus agnus;
     private final AbstractDenise denise;
-    private final AmigaDisplay display;
+    private final FrameSink display;
 
-    // Double buffer for the asynchronous presenter: the emulation writes frameBuffer, the
-    // rendering thread reads renderBuffer. When a frame is complete the two are swapped, so
-    // the expensive composition (line doubling, canvas allocation, scaling) does NOT run on
-    // the MasterClock thread.
-    private int[] frameBuffer;
-    private int[] renderBuffer;
+    private final int[] frameBuffer;
 
     // Remote play (docs/remote-play-plan.md sections 2 and 11.1): when a host is active,
     // every completed frame is also handed to it. This is the only place where a whole frame
     // is born, so the video starts here. With the feature off the field is null and the hot
     // path is unchanged: one comparison with null.
-    private volatile RemotePlayHost remotePlayHost;
+    private volatile FrameSink remotePlayHost;
 
     // Output to a MiSTer running the Groovy core (docs/groovy-mister-plan.md): the same
     // hand-over as remote play, one comparison with null when off.
-    private volatile MisterOutput misterOutput;
+    private volatile FrameSink misterOutput;
 
-    private final Object renderLock = new Object();
-    private volatile boolean renderRunning;
-    private boolean renderBusy;
+    // Output to a CRT on a second output of the PC (docs/real-crt-native-plan.md): the same
+    // hand-over again, one comparison with null when off.
+    private volatile FrameSink crtOutput;
+
     private final FrameInfo frameInfo = new FrameInfo();
-    private final FrameInfo asyncFrameInfo = new FrameInfo();
-    private FrameInfo pendingInfo;
-    private Thread renderThread;
 
     // beamX/beamY (debug overlay of the beam) are computed lazily (see getBeamX/getBeamY),
     // only when requested, instead of with an integer division at every tick (~7M/s).
@@ -102,7 +87,7 @@ public final class VirtualCRT {
     // model clamps deep HBLANK on the left, so col 836 would keep the end-of-line colour.
     // The value depends on the NEXT line, so it is sampled at CCK 0 of V+1 and stored per
     // line; the correction is applied ONLY to the regression screenshot
-    // (saveRegressionScreenshot), NOT to the live framebuffer, where that column is
+    // (regressionCrop), NOT to the live framebuffer, where that column is
     // blanked, so the games' display is unchanged.
     // 4*(227 - HBLANK_MIN) = 4*(227-18) = 836.
     private static final int RIGHT_HBLANK_WRAP_COL = 4 * (227 - 0x12); // 836
@@ -117,7 +102,7 @@ public final class VirtualCRT {
     private final int[] borderCck0Rgb = new int[RAW_HEIGHT];  // COLOR00 at beam cck 0 of each line
     private final int[] borderCck1Rgb = new int[RAW_HEIGHT];  // COLOR00 at beam cck 1 of each line
     // 8-bit mask, one bit per sub-pixel of the two wrap cells: where the bit is set the
-    // line produced content and the wrap does not apply. See saveRegressionScreenshot.
+    // line produced content and the wrap does not apply. See regressionCrop.
     private final int[] wrapIsPlayfield = new int[RAW_HEIGHT];
     private int frameHiresLines;
     private int frameLoresLines;
@@ -155,11 +140,6 @@ public final class VirtualCRT {
     private int frameFirstDrawnLine = -1;
     private int frameLastDrawnLine  = -1;
 
-    // Diagnostics: time spent rendering (on the MasterClock thread), one line per second.
-    private long renderNanos;
-    private int  renderFrames;
-    private long renderLogStartNs = System.nanoTime();
-
     // -- Output stage -----------------------------------------------------------------
     // A ring of items handed over by the emulation thread (lines and frame ends) and consumed
     // in order by the output thread. Every field above that the rendering writes belongs to
@@ -176,6 +156,8 @@ public final class VirtualCRT {
     private static final long IDLE_EXIT_NS = 200_000_000L;
 
     private static final int WORKER_NONE = 0, WORKER_RUNNING = 1, WORKER_PARKED = 2;
+    /** Longest park in a wait for the output thread without a wake-up; normally it never runs out. */
+    private static final long WAIT_SAFETY_NS = 50_000_000L;
 
     /** What the emulation thread hands over: a completed line, or the end of a frame. */
     private static final class OutputItem {
@@ -197,44 +179,57 @@ public final class VirtualCRT {
     private final OutputItem[] ring = new OutputItem[RING_SIZE];
     private volatile long handedOver;    // items handed over so far
     private volatile long processed;     // items the output stage has finished
-    private final Object workerLock = new Object();
-    private volatile int workerState = WORKER_NONE;
-    private Thread worker;
-    private volatile Throwable workerFailure;
     /** The emulation thread's twin of {@link #frameMaxRow}, for its own per-row arrays. */
     private int producerMaxRow = -1;
 
-    public VirtualCRT(AbstractAgnus agnus, AbstractDenise denise, AmigaDisplay display) {
+    /** The second thread that renders the lines, or null: each is rendered as handed over. */
+    private SecondThread lineWorker;
+
+    /** The hand-over to a thread that renders the lines. */
+    private interface SecondThread {
+        void waitFor(long target);
+
+        void checkFailure();
+
+        void wake();
+    }
+
+    /**
+     * The machine's output stage as the desktop runs it: the lines are rendered on a second
+     * thread unless {@code -Damiga.denisethread=false}.
+     */
+    public VirtualCRT(AbstractAgnus agnus, AbstractDenise denise, FrameSink display) {
+        this(agnus, denise, display, (Void) null);
+        if (RENDER_THREAD) {
+            lineWorker = new LineWorker();
+            denise.setRenderSync(this::drain);
+        }
+    }
+
+    /**
+     * An output stage that never starts a thread: every line is rendered on the emulation
+     * thread as it is handed over, and every frame is presented there too. For a host
+     * without threads.
+     */
+    public static VirtualCRT singleThreaded(AbstractAgnus agnus, AbstractDenise denise,
+                                            FrameSink display) {
+        return new VirtualCRT(agnus, denise, display, (Void) null);
+    }
+
+    private VirtualCRT(AbstractAgnus agnus, AbstractDenise denise, FrameSink display, Void common) {
         this.agnus = Objects.requireNonNull(agnus, "agnus");
         this.denise = Objects.requireNonNull(denise, "denise");
         this.display = Objects.requireNonNull(display, "display");
         this.frameBuffer = new int[RAW_WIDTH * RAW_HEIGHT];
-        this.renderBuffer = new int[RAW_WIDTH * RAW_HEIGHT];
         for (int i = 0; i < RING_SIZE; i++) ring[i] = new OutputItem(denise.newLineJob());
         reset();
-        startRenderThread();
-        if (RENDER_THREAD) denise.setRenderSync(this::drain);
-    }
-
-    // Optional extra thread for the COMPOSITION of the frame (line doubling, scaling, paint),
-    // opt-in through -Damiga.asyncrender=true: the output stage hands each completed frame
-    // to it and goes on, and a frame that arrives while the previous one is still being
-    // composed is skipped. By default the output stage composes the frame itself.
-    private static final boolean ASYNC_RENDER = Boolean.getBoolean("amiga.asyncrender");
-
-    private void startRenderThread() {
-        if (!ASYNC_RENDER) return; // the output stage composes the frame itself by default
-        renderRunning = true;
-        renderThread = new Thread(this::renderLoop, "amiga-frame-render");
-        renderThread.setDaemon(true);
-        renderThread.start();
     }
 
     /**
      * Attaches (or detaches, with {@code null}) the remote play host: from now on every
      * completed frame is also handed to it.
      */
-    public void setRemotePlayHost(RemotePlayHost host) {
+    public void setRemotePlayHost(FrameSink host) {
         this.remotePlayHost = host;
     }
 
@@ -242,48 +237,21 @@ public final class VirtualCRT {
      * Attaches (or detaches, with {@code null}) the MiSTer output: from now on every
      * completed frame is also handed to it.
      */
-    public void setMisterOutput(MisterOutput output) {
+    public void setMisterOutput(FrameSink output) {
         this.misterOutput = output;
     }
 
-    /** Stops the rendering threads (optional; they are daemons anyway). */
-    public void stop() {
-        drain();
-        synchronized (renderLock) {
-            renderRunning = false;
-            renderLock.notifyAll();
-        }
+    /**
+     * Attaches (or detaches, with {@code null}) the CRT output: from now on every completed
+     * frame is also handed to it.
+     */
+    public void setCrtOutput(FrameSink output) {
+        this.crtOutput = output;
     }
 
-    private void renderLoop() {
-        while (true) {
-            int[] buf;
-            FrameInfo info;
-            synchronized (renderLock) {
-                while (renderRunning && !renderBusy) {
-                    try {
-                        renderLock.wait();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-                if (!renderRunning) return;
-                buf = renderBuffer;
-                info = pendingInfo;
-            }
-
-            // Composition + paint outside the lock and outside the emulation thread.
-            long t0 = System.nanoTime();
-            display.renderFrame(buf, RAW_WIDTH, RAW_HEIGHT, info);
-            renderNanos += System.nanoTime() - t0;
-            logRenderStats();
-
-            synchronized (renderLock) {
-                renderBusy = false;
-                renderLock.notifyAll();
-            }
-        }
+    /** Waits for the output stage to finish what it was handed (its thread is a daemon). */
+    public void stop() {
+        drain();
     }
 
     public void reset() {
@@ -303,7 +271,12 @@ public final class VirtualCRT {
         frameLastDrawnLine  = -1;
     }
 
-    public void tick() {
+    /**
+     * Looks at the beam: hands over a completed line or frame and samples the border colour of
+     * the first two colour clocks of a line. Returns true while such a sample is still due; with
+     * none due, nothing happens here before the beam starts another line or frame.
+     */
+    public boolean tick() {
         int hpos = agnus.getHpos();
         int vpos = agnus.getVpos();
         int frameCount = agnus.getFrameCount();
@@ -331,11 +304,11 @@ public final class VirtualCRT {
             // the controls must not skip with it. It is the fixed quantisation point of plan
             // section 4.3: once per frame, on the emulation thread, always in the same place.
             blankWrapRowsBelowFrame();
-            RemotePlayHost inputHost = remotePlayHost;
+            FrameSink inputHost = remotePlayHost;
             if (inputHost != null) {
                 inputHost.applyPendingInput();
             }
-            MisterOutput misterInput = misterOutput;
+            FrameSink misterInput = misterOutput;
             if (misterInput != null) {
                 misterInput.applyPendingInput();
             }
@@ -352,7 +325,7 @@ public final class VirtualCRT {
                 // on the first two and playfield on the last two - so a single flag for
                 // the whole cell would turn all four on or off together. The per-sub-pixel
                 // mask comes with the rendered line (wrapIsPlayfield, see renderItem). See
-                // the comment in saveRegressionScreenshot.
+                // the comment in regressionCrop.
                 borderCck1Rgb[wrapPendingRow] = NO_WRAP_SAMPLE;
                 wrapPendingRow1 = wrapPendingRow;
             }
@@ -367,27 +340,9 @@ public final class VirtualCRT {
         lastHpos = hpos;
         lastVpos = vpos;
         lastFrameCount = frameCount;
+        return wrapPendingRow >= 0 || wrapPendingRow1 >= 0;
     }
 
-
-    private static final boolean DEBUG_RENDER_LOG = false; // [RENDER] diagnostics (off by default)
-
-    private void logRenderStats() {
-        if (!DEBUG_RENDER_LOG) return;
-        renderFrames++;
-        long now = System.nanoTime();
-        long elapsed = now - renderLogStartNs;
-        if (elapsed >= 1_000_000_000L) {
-            double renderMsPerSec = renderNanos / 1_000_000.0;
-            double pct = 100.0 * renderNanos / elapsed;
-            double msPerFrame = renderFrames > 0 ? renderMsPerSec / renderFrames : 0;
-            System.out.printf("[RENDER] %.1f ms/s (%.1f%% of the time) frames=%d (%.2f ms/frame)%n",
-                    renderMsPerSec, pct, renderFrames, msPerFrame);
-            renderNanos = 0;
-            renderFrames = 0;
-            renderLogStartNs = now;
-        }
-    }
 
     /**
      * Clears the framebuffer rows the frame just closed did not cover.
@@ -498,10 +453,13 @@ public final class VirtualCRT {
 
     /** The ring slot to fill next; waits while the ring is full. Emulation side. */
     private OutputItem nextItem() {
-        checkWorkerFailure();
         final long n = handedOver;
-        if (n - processed >= RING_SIZE) {
-            waitFor(n - RING_SIZE + 1);
+        final SecondThread w = lineWorker;
+        if (w != null) {
+            w.checkFailure();
+            if (n - processed >= RING_SIZE) {
+                w.waitFor(n - RING_SIZE + 1);
+            }
         }
         return ring[(int) (n & (RING_SIZE - 1))];
     }
@@ -510,13 +468,14 @@ public final class VirtualCRT {
     private void handOver(OutputItem it) {
         final long n = handedOver + 1;
         handedOver = n;
-        if (!RENDER_THREAD) {
+        final SecondThread w = lineWorker;
+        if (w == null) {
             renderItem(it);
             processed = n;
             return;
         }
         if (it.frameEnd || n - processed >= WAKE_BATCH) {
-            wakeWorker();
+            w.wake();
         }
     }
 
@@ -526,91 +485,136 @@ public final class VirtualCRT {
      * the calling thread.
      */
     public void drain() {
-        final long n = handedOver;
-        if (processed < n) {
-            waitFor(n);
-        }
-        checkWorkerFailure();
-    }
-
-    private void waitFor(long target) {
-        wakeWorker();
-        int spins = 0;
-        while (processed < target) {
-            if (++spins < 2000) {
-                Thread.onSpinWait();
-            } else if (spins < 2100) {
-                Thread.yield();
-            } else {
-                LockSupport.parkNanos(20_000L);
-            }
-        }
-    }
-
-    private void checkWorkerFailure() {
-        final Throwable t = workerFailure;
-        if (t != null) {
-            workerFailure = null;
-            throw new IllegalStateException("Denise output stage failed", t);
-        }
-    }
-
-    private void wakeWorker() {
-        if (workerState == WORKER_RUNNING) {
+        final SecondThread w = lineWorker;
+        if (w == null) {
             return;
         }
-        synchronized (workerLock) {
-            if (workerState == WORKER_NONE) {
-                workerState = WORKER_RUNNING;
-                worker = new Thread(this::workerLoop, "amiga-denise");
-                worker.setDaemon(true);
-                worker.start();
-            } else if (workerState == WORKER_PARKED) {
-                workerState = WORKER_RUNNING;
-                LockSupport.unpark(worker);
-            }
+        final long n = handedOver;
+        if (processed < n) {
+            w.waitFor(n);
         }
+        w.checkFailure();
     }
 
     /**
      * The output thread: renders the items in order, parks when there are none, and exits
      * after {@link #IDLE_EXIT_NS} without work so that an idle machine holds no thread.
-     *
-     * <p>Parking is announced <b>before</b> the last look at the ring, and the emulation side
-     * publishes an item <b>before</b> it looks at the state: one of the two always sees the
-     * other, so no item can be left waiting for a thread that never wakes.
      */
-    private void workerLoop() {
-        for (;;) {
-            long done = processed;
-            while (done < handedOver) {
-                final OutputItem it = ring[(int) (done & (RING_SIZE - 1))];
-                try {
-                    renderItem(it);
-                } catch (Throwable t) {
-                    workerFailure = t;
-                }
-                processed = ++done;
-            }
-            synchronized (workerLock) {
-                workerState = WORKER_PARKED;
-            }
-            if (processed < handedOver) {
-                synchronized (workerLock) {
-                    if (workerState == WORKER_PARKED) workerState = WORKER_RUNNING;
-                }
-                continue;
-            }
-            LockSupport.parkNanos(this, IDLE_EXIT_NS);
-            synchronized (workerLock) {
-                if (workerState == WORKER_PARKED) {
-                    // Nobody woke this thread: a timeout or a spurious return.
-                    if (processed >= handedOver) {
-                        workerState = WORKER_NONE;
-                        worker = null;
-                        return;
+    private final class LineWorker implements SecondThread {
+
+        private final Object workerLock = new Object();
+        private volatile int workerState = WORKER_NONE;
+        private Thread worker;
+        private volatile Throwable workerFailure;
+        /** The thread parked in {@link #waitFor}, or null, and the count it waits for. */
+        private volatile Thread waiter;
+        private volatile long waitTarget;
+
+        /**
+         * Waits until {@link #processed} reaches {@code target}: a short spin, then a park the
+         * output thread ends as soon as it gets there. A timed park cannot stand in for that
+         * wake-up: the operating system rounds a short timeout up to its timer quantum (up to
+         * 15.6 ms on Windows), many times the work left.
+         *
+         * <p>The waiter publishes {@link #waitTarget} and {@link #waiter} <b>before</b> its last
+         * look at {@code processed}, and the output thread publishes {@code processed}
+         * <b>before</b> it looks at them: one of the two always sees the other. One waiter is
+         * woken at a time (the emulation thread); a second thread waiting at the same moment
+         * falls back on the park's timeout, which is otherwise only a safety net.
+         */
+        @Override
+        public void waitFor(long target) {
+            wake();
+            int spins = 0;
+            while (processed < target) {
+                if (++spins < 2000) {
+                    Thread.onSpinWait();
+                } else if (spins < 2100) {
+                    Thread.yield();
+                } else {
+                    waitTarget = target;
+                    waiter = Thread.currentThread();
+                    if (processed < target) {
+                        LockSupport.parkNanos(this, WAIT_SAFETY_NS);
                     }
+                    waiter = null;
+                }
+            }
+        }
+
+        /** Wakes the thread in {@link #waitFor} once {@code done} items are rendered. Output side. */
+        private void wakeWaiter(long done) {
+            final Thread w = waiter;
+            if (w != null && done >= waitTarget) {
+                LockSupport.unpark(w);
+            }
+        }
+
+        @Override
+        public void checkFailure() {
+            final Throwable t = workerFailure;
+            if (t != null) {
+                workerFailure = null;
+                throw new IllegalStateException("Denise output stage failed", t);
+            }
+        }
+
+        @Override
+        public void wake() {
+            if (workerState == WORKER_RUNNING) {
+                return;
+            }
+            synchronized (workerLock) {
+                if (workerState == WORKER_NONE) {
                     workerState = WORKER_RUNNING;
+                    worker = new Thread(this::run, "amiga-denise");
+                    worker.setDaemon(true);
+                    worker.start();
+                } else if (workerState == WORKER_PARKED) {
+                    workerState = WORKER_RUNNING;
+                    LockSupport.unpark(worker);
+                }
+            }
+        }
+
+        /**
+         * Parking is announced <b>before</b> the last look at the ring, and the emulation side
+         * publishes an item <b>before</b> it looks at the state: one of the two always sees the
+         * other, so no item can be left waiting for a thread that never wakes.
+         */
+        private void run() {
+            for (;;) {
+                long done = processed;
+                while (done < handedOver) {
+                    final OutputItem it = ring[(int) (done & (RING_SIZE - 1))];
+                    try {
+                        renderItem(it);
+                    } catch (Throwable t) {
+                        workerFailure = t;
+                    }
+                    processed = ++done;
+                    wakeWaiter(done);
+                }
+                synchronized (workerLock) {
+                    workerState = WORKER_PARKED;
+                }
+                if (processed < handedOver) {
+                    synchronized (workerLock) {
+                        if (workerState == WORKER_PARKED) workerState = WORKER_RUNNING;
+                    }
+                    continue;
+                }
+                LockSupport.parkNanos(this, IDLE_EXIT_NS);
+                synchronized (workerLock) {
+                    if (workerState == WORKER_PARKED) {
+                        // Nobody woke this thread: a timeout or a spurious return.
+                        if (processed >= handedOver) {
+                            workerState = WORKER_NONE;
+                            worker = null;
+                            return;
+                        }
+                        workerState = WORKER_RUNNING;
+                    }
                 }
             }
         }
@@ -649,42 +653,36 @@ public final class VirtualCRT {
         return vpos + agnus.getDisplayRowShift();
     }
 
+    /** The graphics board's picture, converted for the window. */
+    private int[] rtgBuffer = new int[0];
+
     /** Presents the frame just closed. Output side. */
     private void presentFrame(OutputItem end) {
         buildFrameInfo(frameInfo, end);
-        // Before presenting: the asynchronous branch swaps frameBuffer with renderBuffer, and
-        // after the swap the frame just completed is no longer in frameBuffer. The cost
-        // allowed here is one copy (section 11.2); submitFrame neither encodes nor sends
-        // anything, and if the network thread is still busy it skips the frame instead of
-        // queueing it.
-        RemotePlayHost host = remotePlayHost;
+        // Every sink receives the same buffer and may only copy it (section 11.2 of the
+        // remote play plan): submitFrame neither encodes nor sends anything, and a sink whose
+        // own thread is still busy skips the frame instead of queueing it.
+        final boolean ntsc = agnus.isBeamNtsc();
+        FrameSink host = remotePlayHost;
         if (host != null) {
-            host.submitFrame(frameBuffer, frameInfo);
+            host.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, ntsc);
         }
-        MisterOutput mister = misterOutput;
+        FrameSink mister = misterOutput;
         if (mister != null) {
-            mister.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, agnus.isBeamNtsc());
+            mister.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, ntsc);
         }
-        if (!ASYNC_RENDER) {
-            // Default: the output stage composes the frame itself.
-            display.renderFrame(frameBuffer, RAW_WIDTH, RAW_HEIGHT, frameInfo);
-            resetFrameModeCounters();
-            return;
+        FrameSink crt = crtOutput;
+        if (crt != null) {
+            crt.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, ntsc);
         }
-        synchronized (renderLock) {
-            if (!renderBusy) {
-                // Swap the frame just completed with the renderer's buffer and wake it up.
-                // The emulation goes on at once on the other buffer.
-                int[] tmp = renderBuffer;
-                renderBuffer = frameBuffer;
-                frameBuffer = tmp;
-                asyncFrameInfo.copyFrom(frameInfo);
-                pendingInfo = asyncFrameInfo;
-                renderBusy = true;
-                renderLock.notifyAll();
-            }
-            // If the renderer is still busy with the previous frame, this one is dropped
-            // (frame skip): the emulation never blocks.
+        io.github.zolfrik.amija.hardware.custom.RtgBoard rtg = agnus.getRtgBoard();
+        if (rtg != null && rtg.shown() && rtg.width() > 0 && rtg.height() > 0) {
+            int n = rtg.width() * rtg.height();
+            if (rtgBuffer.length < n) rtgBuffer = new int[n];
+            rtg.render(rtgBuffer, rtg.width());
+            display.submitRtgFrame(rtgBuffer, rtg.width(), rtg.height());
+        } else {
+            display.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, ntsc);
         }
         resetFrameModeCounters();
     }
@@ -761,25 +759,6 @@ public final class VirtualCRT {
         return frameBuffer;
     }
 
-    /**
-     * Saves the raw PAL framebuffer produced by Denise, without the crop, scaling, line
-     * doubling or overlays applied by AmigaDisplay.
-     */
-    public void saveRawScreenshot(File file) throws IOException {
-        drain();
-        Objects.requireNonNull(file, "file");
-        File dir = file.getParentFile();
-        if (dir != null && !dir.exists()) {
-            dir.mkdirs();
-        }
-
-        int[] snapshot = Arrays.copyOf(frameBuffer, frameBuffer.length);
-        BufferedImage raw = new BufferedImage(RAW_WIDTH, RAW_HEIGHT, BufferedImage.TYPE_INT_RGB);
-        int[] dst = ((DataBufferInt) raw.getRaster().getDataBuffer()).getData();
-        System.arraycopy(snapshot, 0, dst, 0, snapshot.length);
-        ImageIO.write(raw, "png", file);
-    }
-
     // =========================================================================
     // "Regression" crop (vAmigaTS suite)
     // =========================================================================
@@ -814,32 +793,17 @@ public final class VirtualCRT {
     public static final int REGRESSION_CROP_H = 285;
 
     /**
-     * Saves a screenshot cropped exactly like the vAmigaTS regression dumps (716x285), so it
-     * can be compared pixel by pixel with the suite's reference images. Unlike
-     * {@link #saveRawScreenshot}, it excludes the blanking and the overscan outside the
-     * comparison window.
+     * The frame cropped exactly like the vAmigaTS regression dumps ({@link #REGRESSION_CROP_W}
+     * x {@link #REGRESSION_CROP_H}, RGB), so it can be compared pixel by pixel with the suite's
+     * reference images: no blanking, no overscan outside the comparison window. The crop is
+     * moved {@code xOffset} pixels to the right for a reference dump taken with a horizontal
+     * display offset.
      */
-    public void saveRegressionScreenshot(File file) throws IOException {
-        saveRegressionScreenshot(file, 0);
-    }
-
-    /**
-     * As {@link #saveRegressionScreenshot(File)}, with the crop moved {@code xOffset} pixels to
-     * the right: a reference dump taken with a horizontal display offset starts that much later.
-     */
-    public void saveRegressionScreenshot(File file, int xOffset) throws IOException {
+    public int[] regressionCrop(int xOffset) {
         drain();
         final int cropX = REGRESSION_CROP_X + xOffset;
-        Objects.requireNonNull(file, "file");
-        File dir = file.getParentFile();
-        if (dir != null && !dir.exists()) {
-            dir.mkdirs();
-        }
-
         int[] snapshot = Arrays.copyOf(frameBuffer, frameBuffer.length);
-        BufferedImage cropped = new BufferedImage(
-                REGRESSION_CROP_W, REGRESSION_CROP_H, BufferedImage.TYPE_INT_RGB);
-        int[] dst = ((DataBufferInt) cropped.getRaster().getDataBuffer()).getData();
+        int[] dst = new int[REGRESSION_CROP_W * REGRESSION_CROP_H];
         int wrapCropCol = RIGHT_HBLANK_WRAP_COL - cropX; // 836-124 = 712 without offset
         // An interlaced field sits in the framebuffer at its own line numbers: the display
         // interleaves the two fields, which carries the half line between them (see
@@ -898,7 +862,7 @@ public final class VirtualCRT {
                 }
             }
         }
-        ImageIO.write(cropped, "png", file);
+        return dst;
     }
 
     // Lazy computation of the beam position (only on request, e.g. a debug overlay),

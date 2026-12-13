@@ -444,7 +444,8 @@ public final class JoystickKeysDialog {
 
         /** The function's name: on a CD32 pad the buttons carry the pad's own names. */
         private String name(JoystickAction action) {
-            if (cd32Pad && (action == JoystickAction.FIRE || action.isCd32())) {
+            if (cd32Pad && (action == JoystickAction.FIRE || action == JoystickAction.BLUE
+                    || action.isCd32())) {
                 return JoypadButtonsDialog.buttonName(action);
             }
             return Messages.t(action.messageKey());

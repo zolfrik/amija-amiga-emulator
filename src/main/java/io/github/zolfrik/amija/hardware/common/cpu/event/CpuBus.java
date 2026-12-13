@@ -116,6 +116,26 @@ public interface CpuBus {
         return false;
     }
 
+    /** Cache flags of {@link #cacheMode}: code, code in bursts, data, data in bursts. */
+    int CACHE_INSTR = 0x80, CACHE_INSTR_BURST = 0x40, CACHE_DATA = 0x01, CACHE_DATA_BURST = 0x02;
+    int CACHE_ALL = CACHE_INSTR | CACHE_INSTR_BURST | CACHE_DATA | CACHE_DATA_BURST;
+
+    /**
+     * What a 68030 may keep of {@code address} in its caches: the {@code CACHE_*} flags of the
+     * memory there (the board's cache inhibit for that memory).
+     */
+    default int cacheMode(int address) {
+        return CACHE_ALL;
+    }
+
+    /**
+     * True if {@code address} is 32-bit memory outside the chipset, where a 68030 can fill a
+     * cache line in a burst.
+     */
+    default boolean burstCapable(int address) {
+        return false;
+    }
+
     /** Interrupt acknowledge for {@code level}: the vector number. */
     int interruptAcknowledge(int level);
 

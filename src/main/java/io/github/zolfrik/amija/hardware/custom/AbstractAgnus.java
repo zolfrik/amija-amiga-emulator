@@ -89,6 +89,8 @@ public abstract class AbstractAgnus {
     private final Processor processor;
     /** True when the processor has a 32-bit bus (the 68020): see DENISEID. */
     private final boolean wideBusCpu;
+    /** A 68030 reads 0 where nothing drives the data bus: see floatingBusRead. */
+    private final boolean undrivenBusReadsZero;
     /** A COPEN change reaches the Copper one or two colour clocks late only on a 68000 machine. */
     private final boolean dmaconChangeDelayed;
     private final BusRequest     cpuBusReq;
@@ -112,6 +114,15 @@ public abstract class AbstractAgnus {
      * Fast RAM they take part in AutoConfig.
      */
     private final java.util.List<HdController> hdControllers = new java.util.ArrayList<>();
+
+    /**
+     * The AmiJa bridge board (host volumes), or null. Joins the AutoConfig chain after the
+     * hard disk controllers and maps its page like them.
+     */
+    private AmijaBridge bridge;
+
+    /** The RTG graphics board, or null. Its two cards join the chain after the Fast RAM. */
+    private RtgBoard rtg;
 
     /** Byte access to Amiga RAM (chip/slow/fast) for the hard disk controllers. */
     private final HdController.Bus hdBus = new HdController.Bus() {
@@ -730,7 +741,7 @@ public abstract class AbstractAgnus {
     private void setBPLCON0(int value, int pc) {
         if (denise != null) denise.writeRegister(0x100, value);
         // The release is IMMEDIATE, the entry is not: the freeze starts only at the line
-        // boundary in `updateBeam`. So an ERSY raised and lowered within the same line never
+        // boundary in `beamAction`. So an ERSY raised and lowered within the same line never
         // gets here with `syncsStopped` true, and does nothing.
         if (syncsStopped && !ersyActive()) {
             syncsStopped = false;
@@ -751,6 +762,7 @@ public abstract class AbstractAgnus {
             // origin (see INITIAL_HPOS), and two for BPLCON0 reaching the sync generator
             // after the write that clears ERSY.
             hpos = maxHpos - 12;
+            nextBeamHpos = 0;
         }
         // The bitplane sequencer sees BPLCON0 two CCKs after the write, and it sees every write:
         // plane count and resolution are live, not latched per line. A write lands on the
@@ -963,8 +975,13 @@ public abstract class AbstractAgnus {
      * executeEvents from running when there is nothing to do.
      *
      * Both CIAs are ticked TOGETHER at every E-clock.
+     *
+     * <p>With an event-driven processor the event sleeps through the E clocks in which the
+     * CIAs only count and the keyboard only waits. Whoever touches a CIA in between calls
+     * {@link #ciaCatchUp(long)} or {@link #ciaWake()} first.
      */
     private void serviceCiaEvent() {
+        ciaCatchUp(masterClock - E_CLOCK);
         if (ciaA != null) ciaA.tick();
         if (ciaB != null) ciaB.tick();
         if (keyboard != null) keyboard.tick(10);
@@ -1002,7 +1019,62 @@ public abstract class AbstractAgnus {
 
         // Next E clock in 10 master cycles. Done AFTER any reset: after a hard reset
         // masterClock == 0, so it rearms at 10 (consistent with internalReset's arm).
-        scheduleRel(EventSlot.SLOT_CIAA, 10, EventID.CIA_EXECUTE);
+        ciaClock = masterClock;
+        long quiet = 0;
+        if (ciaMaySleep && !systemResetActive) {
+            quiet = CIA_MAX_SLEEP;
+            if (ciaA != null) quiet = Math.min(quiet, ciaA.quietTicks());
+            if (ciaB != null) quiet = Math.min(quiet, ciaB.quietTicks());
+            if (keyboard != null && quiet != 0) {
+                quiet = Math.min(quiet, keyboard.quietTicks(E_CLOCK));
+            }
+        }
+        scheduleRel(EventSlot.SLOT_CIAA, E_CLOCK * (quiet + 1), EventID.CIA_EXECUTE);
+    }
+
+    /** Master cycles of one E clock. */
+    private static final int E_CLOCK = 10;
+
+    /** The longest rest of the E-clock event, in E clocks. */
+    private static final int CIA_MAX_SLEEP = 0xFFFF;
+
+    /**
+     * The last E clock the CIAs and the keyboard have been through. Not state: a machine is
+     * saved awake (see {@link #beforeStateSaved()}), and then it follows from the event.
+     */
+    private transient long ciaClock;
+
+    /** Key events are looked for often enough for the E-clock event to rest. */
+    private transient boolean ciaMaySleep;
+
+    final void allowCiaSleep() {
+        ciaMaySleep = true;
+    }
+
+    /** The CIAs and the keyboard go through the E clocks they slept, up to {@code now}. */
+    private void ciaCatchUp(long now) {
+        final int n = (int) ((now - ciaClock) / E_CLOCK);
+        if (n <= 0) return;
+        if (ciaA != null) ciaA.skipTicks(n);
+        if (ciaB != null) ciaB.skipTicks(n);
+        if (keyboard != null) keyboard.skipTicks(n, E_CLOCK);
+        ciaClock += (long) n * E_CLOCK;
+    }
+
+    /** Before anything that changes a CIA: up to date, and ticked again at the next E clock. */
+    private void ciaWake() {
+        ciaCatchUp(masterClock);
+        scheduleAbs(EventSlot.SLOT_CIAA, ciaClock + E_CLOCK, EventID.CIA_EXECUTE);
+    }
+
+    /** A key event that arrived from the host is served at the next E clock. */
+    final void pollHostInput() {
+        if (keyboard != null && keyboard.takeHostEvent()) ciaWake();
+    }
+
+    /** To be called before the machine's state is read out. */
+    public void beforeStateSaved() {
+        ciaWake();
     }
 
     // =========================================================================
@@ -1143,7 +1215,7 @@ public abstract class AbstractAgnus {
 
     /**
      * The software reset has re-anchored the horizontal counter: at the next {@code hpos 1}
-     * the interrupted line must be counted. See {@code updateBeam()} and
+     * the interrupted line must be counted. See {@code beamAction()} and
      * {@code internalReset()}.
      */
     private boolean resetRowPending = false;
@@ -1518,13 +1590,13 @@ public abstract class AbstractAgnus {
     // list). Without the freeze every display inherits ERSY+GAUD ($0102), and LED Storm goes
     // black because its copper writes $a302 (ERSY) every frame. There is never a genlock, so
     // ERSY always means sync stopped. HP reads 0 throughout (`ersy2` measures it: $4000
-    // repeated), and vpos stands still because `updateBeam` does not advance it.
+    // repeated), and vpos stands still because `beamAction` does not advance it.
 
     /**
      * The freeze is <b>in progress</b>.
      *
      * <p>Not the same as "ERSY is high". It starts at the first line boundary with ERSY high
-     * (see {@code updateBeam}) and ends <b>at once</b> when BPLCON0 clears the bit (see
+     * (see {@code beamAction}) and ends <b>at once</b> when BPLCON0 clears the bit (see
      * {@code setBPLCON0}).
      */
     private boolean syncsStopped = false;
@@ -1890,7 +1962,9 @@ public abstract class AbstractAgnus {
         Arrays.fill(busOwners, BusOwner.NONE.ordinal());
         this.processor = processor;
         this.cpu       = processor instanceof AbstractMotorola m ? m : null;
-        this.wideBusCpu = processor != null && processor.model() == io.github.zolfrik.amija.hardware.common.cpu.CpuModel.M68020;
+        this.wideBusCpu = processor != null && processor.model().isAtLeast68020();
+        this.undrivenBusReadsZero = processor != null
+                && processor.model() == io.github.zolfrik.amija.hardware.common.cpu.CpuModel.M68030;
         this.dmaconChangeDelayed = processor == null
                 || processor.model() == io.github.zolfrik.amija.hardware.common.cpu.CpuModel.M68000
                 || processor.model() == io.github.zolfrik.amija.hardware.common.cpu.CpuModel.M68000E;
@@ -2038,7 +2112,8 @@ public abstract class AbstractAgnus {
         // AbstractMotorola.eClockCounter and docs/vamigats-import-order.md, memtim1 outcomes).
         //
         // CiaEClockPhaseTest freezes the invariant.
-        scheduleAbs(EventSlot.SLOT_CIAA, masterClock + ciaAnchor(), EventID.CIA_EXECUTE);
+        ciaClock = masterClock + ciaAnchor() - E_CLOCK;
+        scheduleAbs(EventSlot.SLOT_CIAA, ciaClock + E_CLOCK, EventID.CIA_EXECUTE);
 
         // Arms audio sample production as an event. SLOT_CH0/AUDIO_MIX reschedules itself;
         // this is only the first arm (as for SLOT_CIAA). internalReset rearms it after
@@ -2054,7 +2129,7 @@ public abstract class AbstractAgnus {
      * (phase accumulator).
      */
     private static long audioSampleInterval() {
-        return Math.max(1, 7_093_790L / io.github.zolfrik.amija.audio.JavaSoundAudioOutput.OUTPUT_RATE);
+        return Math.max(1, 7_093_790L / io.github.zolfrik.amija.audio.AudioOutput.OUTPUT_RATE);
     }
 
     /**
@@ -2153,7 +2228,10 @@ public abstract class AbstractAgnus {
      */
     private void cdtvLine(int nextHpos) {
         final long now = masterClock >> 1;
-        if ((masterClock & 1) == 0) cdtvDmac.tick(now);
+        if ((masterClock & 1) == 0 && cdtvDmac.nextTickCck() <= now) {
+            cdtvDmac.tick(now);
+            cdDriveActed = true;
+        }
         if (cdtvFrozenLineCck >= 0) {
             if (!syncsStopped && !(ersyActive() && !lol)) {
                 cdtvFrozenLineCck = -1;
@@ -2165,7 +2243,8 @@ public abstract class AbstractAgnus {
                 return;
             }
         }
-        if (nextHpos != maxHpos - 2 * AKIKO_LINE_LEAD_CCK + 1) return;
+        if (nextHpos != maxHpos - CD_LINE_LEAD_HPOS) return;
+        cdDriveActed = true;
         if (syncsStopped || (ersyActive() && !lol)) {
             cdtvFrozenLineCck = now + lineLengthCck() - 2;
             return;
@@ -2199,26 +2278,46 @@ public abstract class AbstractAgnus {
         return akiko;
     }
 
-    /** A byte of Chip RAM read by a DMA that does not use the chip bus slots. */
+    /**
+     * A byte read by a DMA that does not use the chip bus slots (Akiko, the CDTV DMAC): Chip
+     * RAM, or the Fast RAM board once it is configured. Anything else reads 0.
+     */
     private int dmaReadByte(int address) {
         address &= 0xFFFFFF;
-        if (address >= 0x200000) return 0;
-        return chipRAM.readByte(address & (chipRAM.size() - 1));
+        if (address < 0x200000) return chipRAM.readByte(address & (chipRAM.size() - 1));
+        int offset = fastRamOffset(address);
+        return offset >= 0 ? fastRam.ram().readByte(offset) : 0;
     }
 
-    /** A byte of Chip RAM written by a DMA that does not use the chip bus slots. */
+    /**
+     * A byte written by a DMA that does not use the chip bus slots: Chip RAM, or the Fast
+     * RAM board once it is configured. Anything else is dropped.
+     */
     private void dmaWriteByte(int address, int value) {
         address &= 0xFFFFFF;
-        if (address >= 0x200000) return;
-        chipRAM.writeByte(address & (chipRAM.size() - 1), value & 0xFF);
+        if (address < 0x200000) {
+            chipRAM.writeByte(address & (chipRAM.size() - 1), value & 0xFF);
+            return;
+        }
+        int offset = fastRamOffset(address);
+        if (offset >= 0) fastRam.ram().writeByte(offset, value & 0xFF);
+    }
+
+    /** Offset of {@code address} in the configured Fast RAM board, or -1 outside it. */
+    private int fastRamOffset(int address) {
+        if (fastRam == null || !fastRam.configured()) return -1;
+        int offset = address - fastRam.baseAddr();
+        return offset >= 0 && offset < fastRam.sizeBytes() ? offset : -1;
     }
 
     /** A long word access to Akiko: its bytes are accessed in one go, lowest first. */
     final int akikoReadLong(int address) {
+        nextBeamHpos = 0;
         return akiko.readLong(address);
     }
 
     final void akikoWriteLong(int address, int value) {
+        nextBeamHpos = 0;
         akiko.writeLong(address, value);
     }
 
@@ -2251,11 +2350,46 @@ public abstract class AbstractAgnus {
         }
     }
 
+    /**
+     * Attaches the AmiJa bridge board, right after the constructor; null or a bridge with
+     * nothing to mount removes it.
+     */
+    public void setBridge(AmijaBridge b) {
+        bridge = (b != null && b.pluggedIn()) ? b : null;
+        if (bridge != null) {
+            bridge.setBus(hdBus);
+            bridge.setClock(() -> masterClock * 256L, mode == VideoMode.NTSC);
+        }
+        if (gary != null) {
+            gary.unmapHdControllers();
+            updateAutoconfigPresence();
+        }
+    }
+
+    public AmijaBridge getBridge() {
+        return bridge;
+    }
+
+    /** Attaches the RTG graphics board, right after the constructor; null removes it. */
+    public void setRtgBoard(RtgBoard board) {
+        rtg = board;
+        if (rtg != null) rtg.setBus(hdBus);
+        if (gary != null) {
+            gary.unmapRtg();
+            updateAutoconfigPresence();
+        }
+    }
+
+    public RtgBoard getRtgBoard() {
+        return rtg;
+    }
+
     /** Enables the AutoConfig space if at least one board (Fast RAM or HD) is present. */
     private void updateAutoconfigPresence() {
         if (gary != null) {
             gary.setAutoconfigSpacePresent(autoconfigSpaceAlwaysMapped
-                    || fastRam != null || !hdControllers.isEmpty() || cdtvDmac != null);
+                    || fastRam != null || !hdControllers.isEmpty() || cdtvDmac != null
+                    || bridge != null || rtg != null);
         }
     }
 
@@ -2279,9 +2413,14 @@ public abstract class AbstractAgnus {
     private AutoConfigDevice currentAutoConfigDevice() {
         if (cdtvDmac != null && cdtvDmac.autoconfiguring()) return cdtvDmac;
         if (fastRam != null && fastRam.autoconfiguring()) return fastRam;
+        if (rtg != null) {
+            if (rtg.memoryCard().autoconfiguring()) return rtg.memoryCard();
+            if (rtg.registerCard().autoconfiguring()) return rtg.registerCard();
+        }
         for (HdController c : hdControllers) {
             if (c.autoconfiguring()) return c;
         }
+        if (bridge != null && bridge.autoconfiguring()) return bridge;
         return null;
     }
 
@@ -2294,7 +2433,12 @@ public abstract class AbstractAgnus {
     public java.util.List<Object> autoConfigDevicesForState() {
         java.util.List<Object> out = new java.util.ArrayList<>();
         if (fastRam != null) out.add(fastRam);
+        if (rtg != null) {
+            out.add(rtg.memoryCard());
+            out.add(rtg.registerCard());
+        }
         out.addAll(hdControllers);
+        if (bridge != null) out.add(bridge);
         return out;
     }
 
@@ -2309,11 +2453,18 @@ public abstract class AbstractAgnus {
      * believed otherwise.
      */
     public void rebuildAutoconfigMapping() {
+        nextBeamHpos = 0;
+        ciaClock = trigger[EventSlot.SLOT_CIAA.ordinal()] - E_CLOCK;
         if (akiko != null) akiko.stateLoaded();
         if (gary == null) return;
         gary.unmapFastRam();
         gary.unmapHdControllers();
         gary.unmapCdtvDmac();
+        gary.unmapRtg();
+        if (rtg != null) {
+            if (rtg.memoryMapped()) gary.mapRtgMemory(rtg.memoryBase(), rtg.vramSize());
+            if (rtg.registersMapped()) gary.mapRtgRegisters(rtg.registerBase());
+        }
         if (cdtvDmac != null) {
             cdtvDmac.stateLoaded();
             if (cdtvDmac.mapped()) gary.mapCdtvDmac(cdtvDmac.configuredBaseAddr());
@@ -2323,6 +2474,9 @@ public abstract class AbstractAgnus {
         }
         for (HdController c : hdControllers) {
             if (!c.autoconfiguring()) gary.mapHdController(c.configuredBaseAddr());
+        }
+        if (bridge != null && !bridge.autoconfiguring() && bridge.configuredBaseAddr() != 0) {
+            gary.mapHdController(bridge.configuredBaseAddr());
         }
         updateAutoconfigPresence();
         cpuRouteCacheValid = false; // the memory map has changed
@@ -2334,8 +2488,14 @@ public abstract class AbstractAgnus {
             gary.mapFastRam(fastRam.baseAddr(), fastRam.sizeBytes());
         } else if (dev instanceof HdController hd) {
             gary.mapHdController(hd.configuredBaseAddr());
+        } else if (dev == bridge) {
+            gary.mapHdController(bridge.configuredBaseAddr());
         } else if (dev == cdtvDmac) {
             gary.mapCdtvDmac(cdtvDmac.configuredBaseAddr());
+        } else if (rtg != null && dev == rtg.memoryCard()) {
+            gary.mapRtgMemory(rtg.memoryBase(), rtg.vramSize());
+        } else if (rtg != null && dev == rtg.registerCard()) {
+            gary.mapRtgRegisters(rtg.registerBase());
         }
         cpuRouteCacheValid = false; // the memory map has changed
     }
@@ -2347,6 +2507,15 @@ public abstract class AbstractAgnus {
             if (!c.autoconfiguring() && c.configuredBaseAddr() == base) return c;
         }
         return null;
+    }
+
+    /** The bridge board if its page contains {@code addr}, or null. */
+    private AmijaBridge bridgeAt(int addr) {
+        AmijaBridge b = bridge;
+        if (b == null || b.autoconfiguring() || b.configuredBaseAddr() != (addr & 0xFF0000)) {
+            return null;
+        }
+        return b;
     }
 
     /** Byte read from Amiga RAM (chip/slow/fast) for the hard disk controllers. */
@@ -2364,12 +2533,14 @@ public abstract class AbstractAgnus {
         if (slowRAM != null && addr >= 0xC00000 && addr < 0xC00000 + slowRAM.size()) {
             return slowRAM.readByte(addr - 0xC00000);
         }
+        if (rtg != null && rtg.inMemory(addr)) return rtg.readByte(addr);
         return 0;
     }
 
     /** Byte write to Amiga RAM (chip/slow/fast) for the hard disk controllers. */
     private void hdWriteByte(int addr, int value) {
         addr &= 0xFFFFFF;
+        if (processor != null) processor.hostWrote(addr, 1);
         if (addr < 0x200000) {
             chipRAM.writeByte(addr & (chipRAM.size() - 1), value);
             return;
@@ -2383,7 +2554,9 @@ public abstract class AbstractAgnus {
         }
         if (slowRAM != null && addr >= 0xC00000 && addr < 0xC00000 + slowRAM.size()) {
             slowRAM.writeByte(addr - 0xC00000, value);
+            return;
         }
+        if (rtg != null && rtg.inMemory(addr)) rtg.writeByte(addr, value);
     }
 
     /**
@@ -2394,6 +2567,7 @@ public abstract class AbstractAgnus {
      */
     private void hdWriteBlock(int addr, byte[] src, int srcOff, int len) {
         addr &= 0xFFFFFF;
+        if (processor != null) processor.hostWrote(addr, len);
         if (addr < 0x200000) {
             int local = addr & (chipRAM.size() - 1);
             if (local + len <= chipRAM.size()) { chipRAM.load(local, src, srcOff, len); return; }
@@ -2529,6 +2703,7 @@ public abstract class AbstractAgnus {
         // The accumulator STANDS STILL while the bits come from somewhere else or the
         // shifter stands: it is this source's own cell fraction, not an absolute grid, and
         // it resumes from the same value when the source runs again.
+        // The same step as stepIdleShifter(), written out here on the per-cycle path.
         if (paula != null) {
             // Selection and motors change only with PRB or through a drive's own update
             // (which drops the cache, see the drives' change listener).
@@ -2567,7 +2742,7 @@ public abstract class AbstractAgnus {
             floppyQuietCycles = Math.min(Math.min(quietCycles(df0), quietCycles(df1)),
                                          Math.min(quietCycles(df2), quietCycles(df3)));
         }
-        // (The falling edge of CIA-A's TOD is in updateBeam(), next to the rising one:
+        // (The falling edge of CIA-A's TOD is in beamAction(), next to the rising one:
         // both live on line CIAA_TOD_VPOS.)
 
         // Contention is reset at the start of every CCK (even hpos), so a DMA taking the CCK
@@ -2975,7 +3150,7 @@ public abstract class AbstractAgnus {
         // No second handleCpuBusCycle() here: the 68000's bus FSM advances one state per
         // edge, cpu.fallingEdge() has not run yet, and all the inputs of decideCpuDtack are
         // unchanged since this cycle's risingEdge (busTakenByCustom is written only in
-        // risingEdge, hpos advances only in updateBeam()). The falling-edge bus step does not
+        // risingEdge, hpos advances only in beamAction()). The falling-edge bus step does not
         // read ack/vpa/berr either.
         cpu.fallingEdge(); // samples the IPL here
 
@@ -2987,7 +3162,7 @@ public abstract class AbstractAgnus {
         // all even on the hardware; audio plan section 6.1.1).
         //
         // Called here, after cpu.fallingEdge() (which takes the bus FSM to S5) and BEFORE
-        // updateBeam(), the transfer falls in the master cycle of DTACK. The CPU FSM,
+        // beamAction(), the transfer falls in the master cycle of DTACK. The CPU FSM,
         // arbitration and contention do not move: only the instant the transfer's effect
         // becomes visible changes.
         handleCpuDataTransferPhase();
@@ -2996,6 +3171,78 @@ public abstract class AbstractAgnus {
     // =========================================================================
     // Event-driven processor: the chipset half of the bus (see EventCpuBus)
     // =========================================================================
+
+    /** One master cycle of the read shifter with no drive turning (see chipRisingEdge). */
+    private void stepIdleShifter(byte ciab_prb) {
+        // Selection and motors change only with PRB or through a drive's own update
+        // (which drops the cache, see the drives' change listener).
+        if ((ciab_prb & 0xFF) != idleCachePrb) {
+            idleCachePrb = ciab_prb & 0xFF;
+            idleAnySelected = isAnyDriveSelected(ciab_prb);
+            idleAnyTurning = isAnySelectedDriveTurning(ciab_prb);
+        }
+        final boolean anySelected = idleAnySelected;
+        boolean idleRuns = anySelected
+                ? !idleAnyTurning && paula.isDiskReadArmed()
+                : !paula.isDiskWriting();
+        if (idleRuns && ++idleDiskBitAccum >= IDLE_DISK_CYCLES_PER_BIT) {
+            idleDiskBitAccum = 0;
+            if (anySelected) paula.shiftInFloatingDiskBit();
+            else paula.shiftInDiskBitIdle(0);
+        }
+    }
+
+    /**
+     * The second master cycle of a colour clock (odd {@code hpos}) when nothing in it can be
+     * observed: returns false, having changed nothing, unless the cycle is inert, and
+     * otherwise performs it, with the same result as the whole rising and falling edge.
+     *
+     * <p>No arbitration, Copper, Denise or Blitter work belongs to an odd master cycle. What
+     * remains there is: due events, the drives' colour clock, the line positions of
+     * {@link #beamAction}, the interrupt lines and the IPL. The cycle is inert when
+     * <ul>
+     *   <li>no event is due in it;</li>
+     *   <li>the drives have no work beyond banking their cycles, and CIA-B's port B is the
+     *       value they last took;</li>
+     *   <li>its {@code hpos} is none of the line positions with an action
+     *       ({@link #nextBeamHpos});</li>
+     *   <li>the processor's /RESET line is unchanged.</li>
+     * </ul>
+     * The interrupt lines need no look: a CIA /IRQ changes at an E-clock tick, which always
+     * falls on an even master cycle, or at a processor access, which is followed by the even
+     * falling edge that propagates it; the expansion boards change theirs at a processor
+     * access or at the end of the frame. Every change of Paula's IPL schedules an event one
+     * master cycle later, which makes the next cycle not inert. The drive of a
+     * CD32 or CDTV changes its own in {@link #beamAction}, which then looks at the next
+     * master cycle too, or at a processor access.
+     *
+     * <p>Work added to the odd master cycle must be added here too, or become a condition
+     * that makes the cycle not inert.
+     */
+    final boolean inertOddMasterCycle() {
+        final long mc = masterClock + 1;
+        final int nh = hpos + 1;
+        final int floppyDue = floppyBanked + floppyAccumCycles + 1;
+        if ((hpos & 1) == 0 || nextTrigger <= mc
+                || (floppyBusy && (floppyForce || floppyDue >= floppyQuietCycles))
+                || cpuBusReq.resetLine != lastResetSignal
+                || nh >= nextBeamHpos) {
+            return false;
+        }
+        final byte ciab_prb = ciaB != null ? ciaB.peekPortB() : 0;
+        if ((ciab_prb & 0xFF) != lastCiabPrb) return false;
+
+        masterClock = mc;
+        if (floppyBusy) floppyBanked = floppyDue;
+        floppyAccumCycles = 0;
+        if (paula != null) {
+            stepIdleShifter(ciab_prb);
+            paula.tick(1);
+        }
+        if (!copperBusReq.as) copperBusProcessed = false;
+        hpos = nh;
+        return true;
+    }
 
     /** True at the start of a colour clock, where the arbitration of the slot happens. */
     final boolean atCckStart() { return (hpos & 1) == 0; }
@@ -3046,6 +3293,12 @@ public abstract class AbstractAgnus {
         final boolean odd = (address & 1) != 0;
         final boolean uds = size == 2 || !odd;
         final boolean lds = size == 2 || odd;
+        if (gary != null && directVersion != gary.mapVersion()) buildDirectPages();
+        final int page = (address >>> 16) & 0xFF;
+        final byte kind = directKind[page];
+        if (kind != DIRECT_NONE && (read || kind == DIRECT_FAST)) {
+            return directTransfer(kind, directOffset[page] + (address & 0xFFFF), read, size, odd, uds, lds, data);
+        }
         cpuBusReq.address = address & ~1;
         cpuBusReq.read = read;
         cpuBusReq.uds = uds;
@@ -3085,6 +3338,70 @@ public abstract class AbstractAgnus {
         }
         if (!read) return 0;
         return size == 2 ? word : (odd ? word & 0xFF : (word >>> 8) & 0xFF);
+    }
+
+    private static final byte DIRECT_NONE = 0, DIRECT_FAST = 1, DIRECT_ROM = 2;
+
+    /**
+     * Per 64 KB page of the 24-bit space: whether the processor reaches it as plain memory, the
+     * Fast RAM board ({@link #DIRECT_FAST}, read and write) or the Kickstart ROM
+     * ({@link #DIRECT_ROM}, reads only), with {@link #directOffset} the offset of the page's
+     * first byte in that memory. Derived from Gary's map, rebuilt after every change of it.
+     */
+    private final transient byte[] directKind = new byte[256];
+    private final transient int[] directOffset = new int[256];
+    /** The {@link Gary#mapVersion()} the direct pages were derived from. */
+    private transient int directVersion = Integer.MIN_VALUE;
+
+    private void buildDirectPages() {
+        final Gary.Route r = new Gary.Route();
+        for (int p = 0; p < 256; p++) {
+            directKind[p] = DIRECT_NONE;
+            if (p < 0x20 || (p >= 0xA0 && p < 0xC0)) continue;
+            final int first = p << 16;
+            final int last = first + 0xFFFE;
+            gary.route(first, Gary.AccessType.READ, true, true, true, r);
+            if (!r.ok) continue;
+            final Gary.Target t = r.target;
+            final int eff = r.effectiveAddress;
+            gary.route(last, Gary.AccessType.READ, true, true, true, r);
+            if (!r.ok || r.target != t || r.effectiveAddress != eff + 0xFFFE) continue;
+            if (t == Gary.Target.FAST_RAM) {
+                if (fastRam == null || eff < 0 || eff + 0x10000 > fastRam.sizeBytes()) continue;
+                gary.route(first, Gary.AccessType.WRITE, true, true, true, r);
+                if (!r.ok || r.target != t || r.effectiveAddress != eff) continue;
+                directKind[p] = DIRECT_FAST;
+            } else if (t == Gary.Target.KICKSTART_ROM && rom != null) {
+                directKind[p] = DIRECT_ROM;
+            } else {
+                continue;
+            }
+            directOffset[p] = eff;
+        }
+        directVersion = gary.mapVersion();
+    }
+
+    /**
+     * A processor access to a direct page: the data moves as {@link #handleCpuDataTransfer}
+     * moves it for that memory, and leaves the data bus latches as that path does.
+     */
+    private int directTransfer(byte kind, int eff, boolean read, int size, boolean odd,
+                               boolean uds, boolean lds, int data) {
+        ciaReadSampled = false;
+        ciaWriteDone = false;
+        if (read) {
+            final int word = kind == DIRECT_FAST ? fastRam.ram().readWord(eff & ~1) : rom.readWord(eff & ~1);
+            lastBusData = word;
+            openBusLatch = busLatchValue(word, uds, lds);
+            return size == 2 ? word : (odd ? word & 0xFF : (word >>> 8) & 0xFF);
+        }
+        final int word = size == 2 ? data & 0xFFFF : ((data & 0xFF) << 8) | (data & 0xFF);
+        final RAM fr = fastRam.ram();
+        if (size == 2) fr.writeWord(eff, word);
+        else fr.writeByte(eff, word & 0xFF);
+        lastBusData = word;
+        openBusLatch = busLatchValue(word, uds, lds);
+        return 0;
     }
 
     /** A write of the event-driven processor is being transferred (see setDMACON). */
@@ -3130,11 +3447,67 @@ public abstract class AbstractAgnus {
     /** Installed Slow RAM in bytes. */
     final int slowRamBytes() { return slowRAM != null ? slowRAM.size() : 0; }
 
-    /** The end of the falling edge: Copper bus bookkeeping and the beam counters. */
-    final void chipFallingEdgeEnd() {
+    /**
+     * The end of the falling edge: Copper bus bookkeeping and the beam counters. Returns true
+     * if the beam reached a position with an action: only then can the video output have
+     * something to sample.
+     */
+    final boolean chipFallingEdgeEnd() {
         if (!copperBusReq.as)  copperBusProcessed  = false;
 
-        updateBeam();
+        if (++hpos < nextBeamHpos) return false;
+        beamAction(hpos);
+        nextBeamHpos = findNextBeamHpos();
+        return true;
+    }
+
+    /**
+     * The next {@code hpos} of the current line at which {@link #beamAction} has something to
+     * do: below it the beam only counts. 0 forces the look at the next master cycle; every
+     * change of a position, of the line length or of {@code hpos} itself outside the count
+     * sets it so. Derived, not state.
+     */
+    private transient int nextBeamHpos;
+
+    /** Where the CD drive of a CD32 or CDTV does its line work, before the end of the line. */
+    private static final int CD_LINE_LEAD_HPOS = 2 * AKIKO_LINE_LEAD_CCK - 1;
+
+    /**
+     * The CD drive did something at this position: its interrupt may have changed, and the
+     * next master cycle, which looks at it, is not inert.
+     */
+    private transient boolean cdDriveActed;
+
+    /** The video output has something to sample at the next master cycle: it is not inert. */
+    final void lookAtNextCycle() {
+        nextBeamHpos = 0;
+    }
+
+    private int findNextBeamHpos() {
+        final int h = hpos;
+        if (vposWriteDue >= 0 || resetDriveHsyncPending || resetRowPending || cdDriveActed) {
+            cdDriveActed = false;
+            return h + 1;
+        }
+        if (h < 1) return 1;
+        int next = maxHpos;
+        if (akiko != null || cdtvDmac != null) {
+            if (cdtvFrozenLineCck >= 0) return h + 1;
+            final int line = maxHpos - CD_LINE_LEAD_HPOS;
+            if (h < line) next = line;
+            final long due = akiko != null ? akiko.nextTickCck() : cdtvDmac.nextTickCck();
+            if (due != Long.MAX_VALUE) {
+                next = (int) Math.min(next, h + Math.max(1, 2 * due - masterClock));
+            }
+        }
+        final int lead = maxHpos - TRIGGER_VPOS_LEAD_HPOS;
+        if (h < lead) next = Math.min(next, lead);
+        else if (h < lead + 1) next = Math.min(next, lead + 1);
+        if (h < todRiseHposA) next = Math.min(next, todRiseHposA);
+        if (h < todFallHposA) next = Math.min(next, todFallHposA);
+        if (h < todRiseHposB) next = Math.min(next, todRiseHposB);
+        if (h < todFallHposB) next = Math.min(next, todFallHposB);
+        return next;
     }
 
     private void scheduleSyncEvent(int flag) {
@@ -3326,7 +3699,7 @@ public abstract class AbstractAgnus {
                 cd32TodCounter -= lineCck;
             }
         } else if (vpos == CIAA_TOD_VPOS) {
-            // LOF ? 132 : 18; LOF=1 is field==0 (see longFrame in updateBeam).
+            // LOF ? 132 : 18; LOF=1 is field==0 (see longFrame in beamAction).
             final int hoffset = (field == 0) ? TOD_HOFFSET_CIAA_LONG : TOD_HOFFSET_CIAA_SHORT;
             todRiseHposA = todPulseRiseHpos(todIncOffsetCck(hoffset, lineStartCck));
             todFallHposA = todRiseHposA < 0 ? -1 : todRiseHposA + TOD_PULSE_WIDTH_SC;
@@ -3341,7 +3714,8 @@ public abstract class AbstractAgnus {
     // =========================================================================
 
     /**
-     * Advances the raster position by 1 system clock.
+     * What happens when the raster position reaches {@code nextHpos}. Every position tested
+     * here must be one that {@link #findNextBeamHpos} returns.
      *
      * Handles:
      *   - end of line: hpos reset, vpos increment;
@@ -3349,10 +3723,7 @@ public abstract class AbstractAgnus {
      *     reloads them);
      *   - the TOD pulses of the two CIAs.
      */
-    private void updateBeam() {
-        int nextHpos = hpos + 1;
-        hpos = nextHpos;
-
+    private void beamAction(int nextHpos) {
         // The custom-chip reset RE-ANCHORS the horizontal counter at the instant of the
         // reset: the current line ends there and its remaining CCKs vanish, while the vertical
         // counter advances as at a normal line boundary, one CCK later. Measured on the
@@ -3374,23 +3745,33 @@ public abstract class AbstractAgnus {
             armTodPulses((masterClock - 1) >> 1);
         }
         if (akiko != null) {
-            if ((masterClock & 1) == 0) akiko.tick(masterClock >> 1);
-            if (nextHpos == maxHpos - 2 * AKIKO_LINE_LEAD_CCK + 1) akikoLine();
+            if ((masterClock & 1) == 0 && akiko.nextTickCck() <= masterClock >> 1) {
+                akiko.tick(masterClock >> 1);
+                cdDriveActed = true;
+            }
+            if (nextHpos == maxHpos - CD_LINE_LEAD_HPOS) {
+                akikoLine();
+                cdDriveActed = true;
+            }
         }
         if (cdtvDmac != null) cdtvLine(nextHpos);
         if (ciaB != null) {
             if (nextHpos == todRiseHposB) {
+                ciaWake();
                 ciaB.getPinSet().getTodPin().setExternalInput(true);
                 ciaB.incrementTod();
             } else if (nextHpos == todFallHposB) {
+                ciaWake();
                 ciaB.getPinSet().getTodPin().setExternalInput(false);
             }
         }
         if (ciaA != null) {
             if (nextHpos == todRiseHposA) {
+                ciaWake();
                 ciaA.getPinSet().getTodPin().setExternalInput(true);
                 ciaA.incrementTod();
             } else if (nextHpos == todFallHposA) {
+                ciaWake();
                 ciaA.getPinSet().getTodPin().setExternalInput(false);
             }
         }
@@ -3493,6 +3874,7 @@ public abstract class AbstractAgnus {
         // -- End of frame (start of line 0) ---------------------------------------
         vpos = 0;
         frameCount++;
+        if (rtg != null) rtg.vblank();
         updateVsyncPhase();
 
         // VERTB (Paula INTREQ bit 5, IPL 3): asserted at the start of line 0. NOT earlier at
@@ -3616,6 +3998,14 @@ public abstract class AbstractAgnus {
             paula.assertPortsInterrupt();
         }
 
+        if (bridge != null && bridge.interruptAsserted() && !paula.isPortsInterruptAsserted()) {
+            paula.assertPortsInterrupt();
+        }
+
+        if (rtg != null && rtg.interruptAsserted() && !paula.isPortsInterruptAsserted()) {
+            paula.assertPortsInterrupt();
+        }
+
         if (ciaB != null) {
             boolean ciaBIrq = ciaB.getPinSet().getIrqPin().getPinState();
             if (!ciaBIrq && !paula.isExterInterruptAsserted()) {
@@ -3708,6 +4098,7 @@ public abstract class AbstractAgnus {
             pinsA.setExternalInput(0, 2, true); // /CHNG
             pinsB.getFlagPin().setExternalInput(true); // /INDEX
         }
+        if (pinsB.hasSpecialPinChanges()) ciaWake();
 
         // Published: the selected drives start "clean" again.
         if (sel0) df0.clearStatusDirty();
@@ -4781,6 +5172,9 @@ public abstract class AbstractAgnus {
     private int readCiaData(Gary.Target target, int address) {
         int reg = (address >> 8) & 0x0F;
         int result = lastBusData; // Pull-up or last data on the bus
+        // Reading the ICR starts its acknowledge; no other read changes what the next E clock does.
+        if (reg == 0xD) ciaWake();
+        else ciaCatchUp(masterClock);
 
         if (target == Gary.Target.CIA_A || target == Gary.Target.CIA_BOTH) {
             // CIA-A: low byte (D7-D0) on LDS (odd addresses)
@@ -4803,6 +5197,7 @@ public abstract class AbstractAgnus {
 
     private void writeCiaData(Gary.Target target, int address, int data) {
         int reg = (address >> 8) & 0x0F;
+        ciaWake();
 
         if (target == Gary.Target.CIA_A || target == Gary.Target.CIA_BOTH) {
             // CIA-A: low byte (D7-D0) on LDS
@@ -4863,6 +5258,7 @@ public abstract class AbstractAgnus {
      *   <li>otherwise the word already in the prefetch queue (bytes swapped at an odd
      *       address).</li>
      * </ul>
+     * A 68030 and the A1200 board read 0 in every case.
      *
      * <p>Returning {@link #openBusLatch}, which after a write holds <em>the data just
      * written</em>, made a "write and read back" memory test (exactly how the Kickstart sizes
@@ -4876,7 +5272,7 @@ public abstract class AbstractAgnus {
      */
     private int floatingBusRead(int addr) {
         // The A1200 board pulls the undriven data bus to zero.
-        if (gary.isGayleDecode()) return 0;
+        if (gary.isGayleDecode() || undrivenBusReadsZero) return 0;
         if (isExecutingFromRom()) return 0;
         // The value is the last word FETCHED by the prefetch. When `irc` has been consumed
         // and the prefetch refilling it is still in flight, `ircValid` is false and `irc`
@@ -4894,6 +5290,11 @@ public abstract class AbstractAgnus {
      * $E00000, or Chip RAM while the overlay is on (right after reset, before the Kickstart
      * clears OVL).
      */
+    /** True while the ROM overlay maps the Kickstart over the low memory. */
+    boolean romOverlayOn() {
+        return gary != null && gary.isRomOverlayEnabled();
+    }
+
     private boolean isExecutingFromRom() {
         int pc = processor.getOpcodeAddress() & 0xFFFFFF;
         if (pc >= 0xF80000) return true;
@@ -4935,16 +5336,23 @@ public abstract class AbstractAgnus {
                 int acf = (dev != null) ? dev.peekConfigByte(addr) : 0xFF;
                 yield (acf << 8) | 0xFF;
             }
+            case RTG_VRAM ->
+                rtg.inMemory(addr) ? rtg.readWord(addr) : floatingBusRead(addr);
+            case RTG_REGS ->
+                rtg.inRegisters(addr) ? rtg.readRegister(addr & 0xFFFF) : floatingBusRead(addr);
             case HD_CONTROLLER -> {
                 // Like RAM, the memory drives all 16 bits: the word is read at the ALIGNED
                 // page offset and the CPU selects the byte (UDS/LDS) for byte accesses.
                 HdController hd = hdControllerAt(addr);
-                yield (hd != null) ? hd.peekWord((addr & 0xFFFF) & ~1) : floatingBusRead(addr);
+                if (hd != null) yield hd.peekWord((addr & 0xFFFF) & ~1);
+                AmijaBridge br = bridgeAt(addr);
+                yield (br != null) ? br.peekWord((addr & 0xFFFF) & ~1) : floatingBusRead(addr);
             }
             case RTC ->
                 readRtcBusData(route, addr);
             case CDTV_DMAC -> {
                 int v = 0;
+                nextBeamHpos = 0;       // the access may start the drive's audio
                 if (route.uds) v |= cdtvDmac.readByte(addr & ~1) << 8;
                 if (route.lds) v |= cdtvDmac.readByte(addr | 1);
                 yield v;
@@ -4953,9 +5361,11 @@ public abstract class AbstractAgnus {
                 readGayleBusData(route, addr);
             case EXT_ROM ->
                 extRom.readWord(alignedEff);
-            case AKIKO ->
-                route.uds && route.lds ? akiko.readWord(addr)
+            case AKIKO -> {
+                nextBeamHpos = 0;       // the access may start the drive's audio
+                yield route.uds && route.lds ? akiko.readWord(addr)
                         : route.uds ? akiko.readByte(addr & ~1) << 8 : akiko.readByte(addr | 1);
+            }
             default ->
                 // Open bus: no device drives the data bus. See floatingBusRead().
                 floatingBusRead(addr);
@@ -5091,10 +5501,31 @@ public abstract class AbstractAgnus {
                 }
                 break;
 
+            case RTG_VRAM:
+                if (rtg.inMemory(addr)) {
+                    if (uds && lds) {
+                        rtg.writeWord(addr, data);
+                    } else if (uds) {
+                        rtg.writeByte(addr & ~1, (data >> 8) & 0xFF);
+                    } else if (lds) {
+                        rtg.writeByte(addr | 1, data & 0xFF);
+                    }
+                }
+                break;
+
+            case RTG_REGS:
+                if (uds && lds && rtg.inRegisters(addr)) rtg.writeRegister(addr & 0xFFFF, data);
+                break;
+
             case HD_CONTROLLER:
                 if (uds && lds) {
                     HdController hd = hdControllerAt(addr);
-                    if (hd != null) hd.pokeWord(addr & 0xFFFF, data);
+                    if (hd != null) {
+                        hd.pokeWord(addr & 0xFFFF, data);
+                    } else {
+                        AmijaBridge br = bridgeAt(addr);
+                        if (br != null) br.pokeWord(addr & 0xFFFF, data);
+                    }
                 }
                 break;
 
@@ -5109,6 +5540,7 @@ public abstract class AbstractAgnus {
                 break;
 
             case CDTV_DMAC:
+                nextBeamHpos = 0;
                 if (uds) cdtvDmac.writeByte(addr & ~1, (data >> 8) & 0xFF);
                 if (lds) cdtvDmac.writeByte(addr | 1, data & 0xFF);
                 break;
@@ -5119,6 +5551,7 @@ public abstract class AbstractAgnus {
                 break;
 
             case AKIKO:
+                nextBeamHpos = 0;
                 if (uds && lds) akiko.writeWord(addr, data);
                 else if (uds) akiko.writeByte(addr & ~1, (data >> 8) & 0xFF);
                 else if (lds) akiko.writeByte(addr | 1, data & 0xFF);
@@ -5165,6 +5598,7 @@ public abstract class AbstractAgnus {
     private void updateLineLength(boolean longLine) {
         lol = longLine;
         maxHpos = longLine ? MAXHPOS_SHORT + 2 : MAXHPOS_SHORT;   // +1 CCK = +2 SC
+        nextBeamHpos = 0;
     }
 
     /** H position (in CCK) returned by VHPOSR: current hpos + BEAM_AHEAD_CCK, wrapped at the line end. */
@@ -5184,7 +5618,7 @@ public abstract class AbstractAgnus {
 
     /**
      * Vpos that VPOSR/VHPOSR report <b>while the freeze is in progress</b>: the real one,
-     * which no longer advances because {@code updateBeam} does not increment it.
+     * which no longer advances because {@code beamAction} does not increment it.
      */
     private int frozenReadVpos() {
         return vposFrozen ? frozenVpos : vpos;
@@ -5398,35 +5832,6 @@ public abstract class AbstractAgnus {
                 // decides both the HP field and (with the wrap at the line end) the vpos.
                 return ((beamPosVAhead(v, h) & 0xFF) << 8) | (beamPosHAhead(h) & 0xFF);
             }
-            case 0x108: return bpl1mod & 0xFFFF;
-            case 0x10A: return bpl2mod & 0xFFFF;
-            case 0x0E0: case 0x0E4: case 0x0E8: case 0x0EC: case 0x0F0: case 0x0F4: {
-                int bidx = (regAddr - 0x0E0) / 4;
-                return (bplPt[bidx] >> 16) & 0x7;
-            }
-            case 0x0E2: case 0x0E6: case 0x0EA: case 0x0EE: case 0x0F2: case 0x0F6: {
-                int bidx = (regAddr - 0x0E2) / 4;
-                return bplPt[bidx] & 0xFFFF;
-            }
-            case 0x120: case 0x124: case 0x128: case 0x12C: case 0x130: case 0x134: case 0x138: case 0x13C: {
-                int sidx = (regAddr - 0x120) / 4;
-                return (sprPt[sidx] >> 16) & 0x7;
-            }
-            case 0x122: case 0x126: case 0x12A: case 0x12E: case 0x132: case 0x136: case 0x13A: case 0x13E: {
-                int sidx = (regAddr - 0x122) / 4;
-                return sprPt[sidx] & 0xFFFF;
-            }
-            // INTENAR / INTREQR read through Paula
-            case 0x09A:
-                return paula != null ? paula.readRegister(0x01C) : 0xFFFF;
-            case 0x09C:
-                return paula != null ? paula.readRegister(0x01E) : 0xFFFF;
-            case 0x02E: // COPCON
-                // Write-only on the hardware, where a read returns bus noise. The current
-                // CDANG state is returned for diagnostic tests that check it after reset.
-                return copper.isDanger() ? 0x0002 : 0x0000;
-            case 0x1DC: // BEAMCON0 (ECS)
-                return beamcon0;
             case 0x1DA: { // HHPOSR (ECS and AGA Agnus)
                 // The horizontal counter itself: one colour clock behind the position
                 // VHPOSR reports at the same instant, which is counted one ahead.
@@ -5454,6 +5859,14 @@ public abstract class AbstractAgnus {
 
     public void writeCustomRegister(int regAddr, int value) {
         regAddr &= 0x1FE;
+
+        // A write to a read-only register ($000-$01E) is a read access: the register's read
+        // side effects happen (a CLXDAT read clears the collisions, a DSKBYTR read the
+        // byte-ready flag) and the value written is lost.
+        if (regAddr < 0x020) {
+            readCustomRegisterImpl(regAddr);
+            return;
+        }
 
         // Blitter
         if (regAddr >= 0x040 && regAddr <= 0x074) {
@@ -5523,6 +5936,7 @@ public abstract class AbstractAgnus {
                 if ((value & 0x8000) != 0) field = 0; else field = 1;
                 vposWriteValue = (triggerVpos & 0xFF) | ((value & 1) << 8);
                 vposWriteDue = masterClock + 2 * 2;
+                nextBeamHpos = 0;
                 // LOL is always reset when VPOSW is written to (all NTSC Agnus versions
                 // and ECS Agnus in NTSC mode): the current line goes back to short.
                 if (lol) updateLineLength(false);
@@ -5531,6 +5945,7 @@ public abstract class AbstractAgnus {
                 vpos = (vpos & 0x100) | ((value >> 8) & 0xFF);
                 triggerVpos = vpos;
                 hpos = (value & 0xFF) << 1;
+                nextBeamHpos = 0;
                 break;
             case 0x08C: // COPINS
                 // Copper instruction fetch strobe - handled by Agnus/Copper
@@ -5703,6 +6118,7 @@ public abstract class AbstractAgnus {
         cd32TodCounter = 0;
         vposWriteDue = -1;
         repeatRow = -1;
+        nextBeamHpos = 0;
         if (hardware) {
             masterClock = 0;
             vpos = 0;
@@ -5721,7 +6137,8 @@ public abstract class AbstractAgnus {
         // CIAs would stop after a CPU RESET instruction (softReset). The anchor is the same
         // phase as the arm at construction and must change with it: see the note there and
         // CiaEClockPhaseTest.
-        scheduleAbs(EventSlot.SLOT_CIAA, masterClock + ciaAnchor(), EventID.CIA_EXECUTE);
+        ciaClock = masterClock + ciaAnchor() - E_CLOCK;
+        scheduleAbs(EventSlot.SLOT_CIAA, ciaClock + E_CLOCK, EventID.CIA_EXECUTE);
         // Rearm audio sample production (SLOT_CH0): like SLOT_CIAA, the event reschedules
         // itself but the scheduler has just been cleared.
         if (paula != null) {
@@ -5823,11 +6240,18 @@ public abstract class AbstractAgnus {
             }
         }
 
+        // The RTG board: back to waiting for AutoConfig, its picture switched off.
+        if (rtg != null) {
+            rtg.reset();
+            if (gary != null) gary.unmapRtg();
+        }
+
         // Hard disk controllers: like the Fast RAM, RESET resets the Zorro bus and the boards
         // wait for AutoConfig again. Their pages are unmapped until base addresses are
         // assigned again.
-        if (!hdControllers.isEmpty()) {
+        if (!hdControllers.isEmpty() || bridge != null) {
             for (HdController c : hdControllers) c.reset();
+            if (bridge != null) bridge.reset();
             if (gary != null) gary.unmapHdControllers();
         }
         // The CDTV's DMAC: the same reset of the Zorro bus.
@@ -5838,10 +6262,11 @@ public abstract class AbstractAgnus {
 
         // The /RES the CPU RESET instruction brings to the custom chips re-anchors the
         // horizontal counter: the current line ends here. Not at power-on, where the beam's
-        // origin is INITIAL_HPOS by construction. See updateBeam().
+        // origin is INITIAL_HPOS by construction. See beamAction().
         if (!hardware && poweredOn) {
             hpos = 0;
             resetRowPending = true;
+            nextBeamHpos = 0;
         }
         poweredOn = true;
 
@@ -6689,6 +7114,30 @@ public abstract class AbstractAgnus {
     }
 
     // =========================================================================
+    // Cacheability for a 68030
+    // =========================================================================
+
+    private final Gary.Route cacheScratchRoute = new Gary.Route();
+
+    /**
+     * What a 68030 may keep of {@code address} in its caches ({@link CpuBus#CACHE_INSTR} and
+     * the other flags): code from any memory; data from memory outside the chip bus, Slow RAM
+     * included; burst fills from Fast RAM and the ROMs. Registers and empty space are not
+     * cached.
+     */
+    public int cpuCacheMode(int address) {
+        final Gary.Route route = gary.route(address & 0xFFFFFF, Gary.AccessType.READ, true, true, true,
+                cacheScratchRoute);
+        if (!route.ok) return 0;
+        return switch (route.target) {
+            case CHIP_RAM, HD_CONTROLLER -> io.github.zolfrik.amija.hardware.common.cpu.event.CpuBus.CACHE_INSTR;
+            case SLOW_RAM -> io.github.zolfrik.amija.hardware.common.cpu.event.CpuBus.CACHE_INSTR | io.github.zolfrik.amija.hardware.common.cpu.event.CpuBus.CACHE_DATA;
+            case FAST_RAM, KICKSTART_ROM, OVERLAY_ROM, EXT_ROM -> io.github.zolfrik.amija.hardware.common.cpu.event.CpuBus.CACHE_ALL;
+            default -> 0;
+        };
+    }
+
+    // =========================================================================
     // Memory accessors for the disassembler / debugger
     // =========================================================================
 
@@ -6702,6 +7151,7 @@ public abstract class AbstractAgnus {
             case EXT_ROM                        -> extRom.readByte(eff);
             case SLOW_RAM                       -> slowRAM.readByte(eff);
             case FAST_RAM                       -> (fastRam != null) ? fastRam.ram().readByte(eff) : 0x00;
+            case RTG_VRAM                       -> rtg.inMemory(address) ? rtg.readByte(address) : 0x00;
             case CUSTOM_REGS                    -> (address % 2 == 0) ? (peekCustomRegister(address) >> 8) & 0xFF : peekCustomRegister(address) & 0xFF;
             case RTC                            -> batteryClock.readByte(address);
             case CIA_A, CIA_B, CIA_BOTH         -> {
@@ -6722,6 +7172,7 @@ public abstract class AbstractAgnus {
             case EXT_ROM                        -> extRom.readWord(eff);
             case SLOW_RAM                       -> slowRAM.readWord(eff);
             case FAST_RAM                       -> (fastRam != null) ? fastRam.ram().readWord(eff) : 0x0000;
+            case RTG_VRAM                       -> rtg.inMemory(address) ? rtg.readWord(address) : 0x0000;
             case CUSTOM_REGS                    -> peekCustomRegister(address);
             case RTC                            -> batteryClock.readWord(address);
             case CIA_A, CIA_B, CIA_BOTH         -> peekCiaData(route.target, address);
@@ -6736,6 +7187,7 @@ public abstract class AbstractAgnus {
      * machine being inspected.
      */
     private int peekCiaData(Gary.Target target, int address) {
+        ciaCatchUp(masterClock);
         int reg = (address >> 8) & 0x0F;
         int result = lastBusData;
         if (target == Gary.Target.CIA_A || target == Gary.Target.CIA_BOTH) {

@@ -65,10 +65,17 @@ import java.util.Set;
  *       {@code *} matches every title that starts with it ({@code agsretroarch*} takes
  *       {@code AGS_Retroarch_v26.hdf} and the next versions). Every mounted image is
  *       tried.</li>
+ *   <li>{@code cd}: the volume identifier of a CD32 disc's ISO 9660 file system, as
+ *       {@link #cdKey} makes it: lower case, letters and digits only ({@code LOOM} is
+ *       {@code loom}). It is the disc's own name, whatever the file is called; only a name
+ *       that tells the disc apart may be entered (many commercial discs share {@code CD32_TEST}
+ *       or {@code CDTV_TEST}). Only {@code fastram} and {@code cpu} ({@code 68020} or
+ *       {@code 68030}, as with an accelerator) apply: the CD32 is otherwise one fixed
+ *       machine.</li>
  * </ul>
  * Settings:
  * <ul>
- *   <li>{@code cpu}: {@code 68000}, {@code 68010} or {@code 68020};</li>
+ *   <li>{@code cpu}: {@code 68000}, {@code 68010}, {@code 68020} or {@code 68030};</li>
  *   <li>{@code chipset}: {@code OCS}, {@code ECS} or {@code AGA}; {@code AGA} builds the
  *       A1200 profile, as a slave declaring {@code WHDLF_ReqAGA} does;</li>
  *   <li>{@code preload}: {@code on} or {@code off}, WHDLoad only: whether WHDLoad is launched
@@ -90,7 +97,8 @@ public final class GameDatabase {
     public enum Format {
         WHDLOAD("whdload"),
         FLOPPY("floppy"),
-        HDF("hdf");
+        HDF("hdf"),
+        CD("cd");
 
         final String token;
 
@@ -230,11 +238,15 @@ public final class GameDatabase {
                         case "68000" -> CpuModel.M68000E;
                         case "68010" -> CpuModel.M68010E;
                         case "68020" -> CpuModel.M68020;
+                        case "68030" -> CpuModel.M68030;
                         default -> null;
                     };
                     if (cpu == null) return null;
+                    // A CD32 only takes a processor from the 68020 on.
+                    if (format == Format.CD && !cpu.isAtLeast68020()) return null;
                 }
                 case "chipset" -> {
+                    if (format == Format.CD) return null;
                     try {
                         chipset = Chipset.valueOf(value);
                     } catch (IllegalArgumentException e) {
@@ -291,6 +303,16 @@ public final class GameDatabase {
             if (dot > 0) cut = dot;
         }
         String key = name.substring(0, cut).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+        return key.isEmpty() ? null : key;
+    }
+
+    /**
+     * The {@code cd} key of a disc's volume identifier: lower case, letters and digits only;
+     * {@code null} when nothing is left.
+     */
+    public static String cdKey(String volumeId) {
+        if (volumeId == null) return null;
+        String key = volumeId.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
         return key.isEmpty() ? null : key;
     }
 

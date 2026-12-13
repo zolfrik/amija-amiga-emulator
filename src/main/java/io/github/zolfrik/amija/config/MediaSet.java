@@ -27,7 +27,8 @@ import java.util.Locale;
 
 /**
  * The media of the machine, in the exact form they take in {@code amiga.properties}: the
- * four floppy drives, the hard disk units and the WHDLoad archive.
+ * four floppy drives, the hard disk units (each an image or a host folder) and the WHDLoad
+ * archive.
  *
  * <p>Besides being the currency exchanged between the views of the F12 popup, it holds the
  * rules that turn a plain list of files into drives ({@link #fromList}): the type comes from
@@ -40,7 +41,7 @@ public final class MediaSet {
     /** Media type, recognised from the file extension. */
     public enum Kind {
         FLOPPY(4, "adf", "ipf", "zip"),
-        HARDDISK(AmigaConfig.HD_UNITS.length, "hdf"),
+        HARDDISK(AmigaConfig.HD_SLOTS, "hdf"),
         WHDLOAD(1, "lha", "lzh"),
         /** A CD32 disc: a .cue or .iso, or a zip holding one. */
         CD(1, "cue", "iso", "zip");
@@ -91,9 +92,11 @@ public final class MediaSet {
     public final String[] floppyDisk = new String[4];
     public final boolean[] floppyConnected = new boolean[4];
     public final boolean[] floppyReadOnly = new boolean[4];
-    public final String[] hdDisk = new String[AmigaConfig.HD_UNITS.length];
-    public final boolean[] hdConnected = new boolean[AmigaConfig.HD_UNITS.length];
-    public final boolean[] hdReadOnly = new boolean[AmigaConfig.HD_UNITS.length];
+    /** The path of each hard disk unit, image or folder; empty or {@code null} = unused. */
+    public final String[] hdDisk = new String[AmigaConfig.HD_SLOTS];
+    /** {@code true} where the unit holds a host folder rather than an image. */
+    public final boolean[] hdFolder = new boolean[AmigaConfig.HD_SLOTS];
+    public final boolean[] hdReadOnly = new boolean[AmigaConfig.HD_SLOTS];
     public boolean whdloadEnabled;
     public String whdloadFile = "";
     /** The CD32 disc; empty if none. */
@@ -107,8 +110,8 @@ public final class MediaSet {
             s.floppyReadOnly[i] = c.driveReadOnly(i);
         }
         for (int u = 0; u < s.hdDisk.length; u++) {
-            s.hdDisk[u] = c.hdDisk(u);
-            s.hdConnected[u] = c.hdEnabled(u);
+            s.hdDisk[u] = c.hdPath(u);
+            s.hdFolder[u] = c.hdKind(u) == AmigaConfig.HdKind.FOLDER;
             s.hdReadOnly[u] = c.hdReadOnly(u);
         }
         s.whdloadEnabled = c.whdloadEnabled();
@@ -124,13 +127,71 @@ public final class MediaSet {
             c.setDriveReadOnly(i, floppyReadOnly[i] || DiskImage.isZipDisk(text(floppyDisk[i])));
         }
         for (int u = 0; u < hdDisk.length; u++) {
-            c.setHdEnabled(u, hdConnected[u]);
-            c.setHdDisk(u, text(hdDisk[u]));
+            c.setHdKind(u, hdFolder[u] ? AmigaConfig.HdKind.FOLDER : AmigaConfig.HdKind.HDF);
+            c.setHdPath(u, text(hdDisk[u]));
             c.setHdReadOnly(u, hdReadOnly[u]);
         }
         c.setWhdloadEnabled(whdloadEnabled);
         c.setWhdloadFile(text(whdloadFile));
         c.setCdImage(text(cdImage));
+    }
+
+    /** {@code true} if unit {@code u} holds a host folder. */
+    public boolean isFolderUnit(int u) {
+        return hdFolder[u] && !text(hdDisk[u]).isEmpty();
+    }
+
+    /** {@code true} if unit {@code u} holds a hard disk image. */
+    public boolean isImageUnit(int u) {
+        return !hdFolder[u] && !text(hdDisk[u]).isEmpty();
+    }
+
+    /**
+     * The units with the host folders of {@code folders} kept where they are and this set's
+     * images moved, in order, to the units left free. The list of Auto mode knows images
+     * only: this is how the folders chosen in Expert survive a change made there. When the
+     * images need more units than are free, the last folders give way: the list is what
+     * the user sees.
+     */
+    public void keepFoldersOf(MediaSet folders) {
+        java.util.List<Integer> images = new java.util.ArrayList<>();
+        for (int u = 0; u < hdDisk.length; u++) {
+            if (isImageUnit(u)) images.add(u);
+        }
+        String[] imagePath = new String[images.size()];
+        boolean[] imageRo = new boolean[images.size()];
+        for (int i = 0; i < images.size(); i++) {
+            imagePath[i] = hdDisk[images.get(i)];
+            imageRo[i] = hdReadOnly[images.get(i)];
+        }
+        int folderCount = 0;
+        for (int u = 0; u < hdDisk.length; u++) {
+            if (folders.isFolderUnit(u)) folderCount++;
+        }
+        int keep = Math.max(0, Math.min(folderCount, hdDisk.length - imagePath.length));
+        boolean[] kept = new boolean[hdDisk.length];
+        for (int u = 0, k = 0; u < hdDisk.length && k < keep; u++) {
+            if (folders.isFolderUnit(u)) {
+                kept[u] = true;
+                k++;
+            }
+        }
+        int next = 0;
+        for (int u = 0; u < hdDisk.length; u++) {
+            if (kept[u]) {
+                hdDisk[u] = folders.hdDisk[u];
+                hdFolder[u] = true;
+                hdReadOnly[u] = folders.hdReadOnly[u];
+            } else if (next < imagePath.length) {
+                hdDisk[u] = imagePath[next];
+                hdFolder[u] = false;
+                hdReadOnly[u] = imageRo[next++];
+            } else {
+                hdDisk[u] = "";
+                hdFolder[u] = false;
+                hdReadOnly[u] = false;
+            }
+        }
     }
 
     /** {@code s} trimmed, or the empty string for {@code null}. */
@@ -159,7 +220,6 @@ public final class MediaSet {
                 case HARDDISK -> {
                     if (hds >= s.hdDisk.length) break;
                     s.hdDisk[hds] = item.path();
-                    s.hdConnected[hds] = true;
                     s.hdReadOnly[hds] = item.readOnly();
                     hds++;
                 }

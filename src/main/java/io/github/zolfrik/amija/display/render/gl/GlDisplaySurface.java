@@ -99,6 +99,25 @@ public final class GlDisplaySurface {
     private int pendingSrcX0, pendingSrcY0, pendingSrcW, pendingSrcH;
     private boolean pendingLores;
 
+    // ---- Graphics board frames (emulation thread -> GL thread) ----------------------------
+    // A frame of the graphics board replaces the RAW while the board shows its picture. It is
+    // a second source for the same monitor: same viewport as the Amiga picture, through the
+    // shader chain chosen for it, with the overlays drawn after the chain. Only without a
+    // chain and with rtgPixelExact is it shown pixel for pixel instead.
+    private int[] rtgMailbox = new int[0];
+    private int rtgW, rtgH;
+    private boolean pendingRtg;     // the frame in the mailbox is a board frame
+    private boolean gRtg;           // the frame on screen is a board frame (GL thread)
+    private int[] rtgScratch = new int[0];
+    private IntBuffer rtgBuf;
+    private int rtgTex, rtgTexW, rtgTexH;  // stored upright (t=1 = top), like ORIG
+    private int gRtgW, gRtgH;
+    private volatile boolean rtgSameShader = true;  // the board's picture uses the chain
+    private volatile Path requestedRtgShader;       // otherwise this preset (null = none)
+    private volatile boolean rtgShaderDirty;
+    private RenderChain rtgChain;                   // GL thread only
+    private volatile boolean rtgPixelExact = true;  // no chain: whole multiples, centred
+
     // Size of the ORIG source texture (crop at NATIVE height, not doubled): width =
     // frameWidth, height = frameHeight/2. It is the "InputSize" the shaders see.
     private final int origW;
@@ -243,6 +262,37 @@ public final class GlDisplaySurface {
             pendingSrcW = frameWidth;
             pendingSrcH = frameHeight / 2;
             pendingLores = lores;
+            pendingRtg = false;
+            if (overlayArgb != null && overlayArgb.length == overlayMailbox.length) {
+                System.arraycopy(overlayArgb, 0, overlayMailbox, 0, overlayMailbox.length);
+                overlayPresent = true;
+                overlaySubmittedId++;
+            } else {
+                overlayPresent = false;
+            }
+            submittedId++;
+            lock.notifyAll();
+        }
+    }
+
+    /** Like {@link #presentRtg(int[], int, int, int[])} without an overlay. */
+    public void presentRtg(int[] rgb, int w, int h) {
+        presentRtg(rgb, w, h, null);
+    }
+
+    /**
+     * Hands over a frame of the graphics board ({@code w x h}, 0xRRGGBB) to present instead
+     * of the RAW, with an {@code overlayArgb} like {@link #present(int[], int, int, FrameInfo,
+     * int[])} ({@code null} = none).
+     */
+    public void presentRtg(int[] rgb, int w, int h, int[] overlayArgb) {
+        if (rgb == null || w <= 0 || h <= 0 || rgb.length < w * h) return;
+        synchronized (lock) {
+            if (rtgMailbox.length < w * h) rtgMailbox = new int[w * h];
+            System.arraycopy(rgb, 0, rtgMailbox, 0, w * h);
+            rtgW = w;
+            rtgH = h;
+            pendingRtg = true;
             if (overlayArgb != null && overlayArgb.length == overlayMailbox.length) {
                 System.arraycopy(overlayArgb, 0, overlayMailbox, 0, overlayMailbox.length);
                 overlayPresent = true;
@@ -332,6 +382,28 @@ public final class GlDisplaySurface {
     }
 
     /**
+     * Selects the shader chain of the graphics board's picture: the Amiga picture's own
+     * ({@code same}), or {@code preset} ({@code null} = none). Applied at the next frame.
+     */
+    public void setRtgShaderPreset(boolean same, Path preset) {
+        synchronized (lock) {
+            rtgSameShader = same;
+            requestedRtgShader = same ? null : preset;
+            rtgShaderDirty = true;
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * {@code true}: a board picture shown without a shader is enlarged by whole factors only,
+     * with square pixels (a window sized to it); {@code false}: it fills the viewport of the
+     * Amiga picture like a shaded one.
+     */
+    public void setRtgPixelExact(boolean exact) {
+        rtgPixelExact = exact;
+    }
+
+    /**
      * Updates a parameter of the active shader live (from the parameters popup). No-op if no
      * shader is active or the parameter does not exist. Applied at the next frame by the GL
      * thread.
@@ -388,6 +460,14 @@ public final class GlDisplaySurface {
                     // best-effort
                 }
                 chain = null;
+            }
+            if (rtgChain != null) {
+                try {
+                    rtgChain.dispose();
+                } catch (Throwable ignore) {
+                    // best-effort
+                }
+                rtgChain = null;
             }
             // Release the GL context on the SAME thread that owns it (initGL/render happened
             // here). Delegating it to the EDT, or leaving it to the peer's removeNotify when
@@ -459,6 +539,9 @@ public final class GlDisplaySurface {
         if (shaderDirty) {
             rebuildChain();
         }
+        if (rtgShaderDirty) {
+            rebuildRtgChain();
+        }
 
         int cw = Math.max(1, canvas.getWidth());
         int ch = Math.max(1, canvas.getHeight());
@@ -472,7 +555,16 @@ public final class GlDisplaySurface {
 
         boolean haveFrame;
         synchronized (lock) {
-            if (submittedId != uploadedId) {
+            if (submittedId != uploadedId && pendingRtg) {
+                if (rtgScratch.length < rtgW * rtgH) rtgScratch = new int[rtgW * rtgH];
+                System.arraycopy(rtgMailbox, 0, rtgScratch, 0, rtgW * rtgH);
+                gRtgW = rtgW;
+                gRtgH = rtgH;
+                gRtg = true;
+                uploadedId = submittedId;
+                newUpload = true;
+            } else if (submittedId != uploadedId) {
+                gRtg = false;
                 fillScratchLocked();
                 gSrcX0 = pendingSrcX0;
                 gSrcY0 = pendingSrcY0;
@@ -490,6 +582,12 @@ public final class GlDisplaySurface {
             return; // nothing to show yet; swapBuffers by the caller
         }
 
+        if (gRtg) {
+            drawRtg(cw, ch);
+            handleSnapshot(cw, ch);
+            return;
+        }
+
         if (newUpload) {
             glBindTexture(GL_TEXTURE_2D, texId);
             uploadBuf.clear();
@@ -504,19 +602,8 @@ public final class GlDisplaySurface {
         // Prepass: crop of the RAW into the ORIG texture (native height).
         renderOrig();
 
-        // Aspect-fit viewport (target aspect = frameWidth:frameHeight) with black bars.
-        float targetAspect = frameWidth / (float) frameHeight;
-        float canvasAspect = cw / (float) ch;
-        int vw, vh;
-        if (canvasAspect > targetAspect) {
-            vh = ch;
-            vw = Math.round(ch * targetAspect);
-        } else {
-            vw = cw;
-            vh = Math.round(cw / targetAspect);
-        }
-        int vx = (cw - vw) / 2;
-        int vy = (ch - vh) / 2;
+        int[] vp = viewport(frameWidth, frameHeight, cw, ch);
+        int vx = vp[0], vy = vp[1], vw = vp[2], vh = vp[3];
 
         boolean drew = false;
         if (chain != null) {
@@ -530,14 +617,32 @@ public final class GlDisplaySurface {
             }
         }
         if (!drew) {
-            drawPassthrough(vx, vy, vw, vh);
+            drawPassthrough(origTex, vx, vy, vw, vh);
         }
 
         drawOverlay(vx, vy, vw, vh);
         handleSnapshot(cw, ch);
     }
 
-    /** Alpha-blends the ARGB overlay (LEDs/FPS/counter) over the viewport. */
+    /**
+     * Aspect-fit viewport of a {@code fw:fh} picture in a {@code cw x ch} canvas, centred,
+     * with black bars: {x, y, w, h}. The one rule for the Amiga picture and the board's.
+     */
+    static int[] viewport(int fw, int fh, int cw, int ch) {
+        float targetAspect = fw / (float) fh;
+        float canvasAspect = cw / (float) ch;
+        int vw, vh;
+        if (canvasAspect > targetAspect) {
+            vh = ch;
+            vw = Math.round(ch * targetAspect);
+        } else {
+            vw = cw;
+            vh = Math.round(cw / targetAspect);
+        }
+        return new int[]{(cw - vw) / 2, (ch - vh) / 2, vw, vh};
+    }
+
+    /** Alpha-blends the ARGB overlay (LEDs/FPS/counter) over the given rectangle. */
     private void drawOverlay(int vx, int vy, int vw, int vh) {
         boolean present;
         boolean upload = false;
@@ -708,7 +813,7 @@ public final class GlDisplaySurface {
     }
 
     /** Presentation without a shader: ORIG -> backbuffer (aspect-fit), NEAREST. */
-    private void drawPassthrough(int vx, int vy, int vw, int vh) {
+    private void drawPassthrough(int tex, int vx, int vy, int vw, int vh) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(vx, vy, vw, vh);
         glUseProgram(0);
@@ -717,7 +822,7 @@ public final class GlDisplaySurface {
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, origTex);
+        glBindTexture(GL_TEXTURE_2D, tex);
         glColor3f(1f, 1f, 1f);
         // ORIG upright (t=1 = top): the top vertex (NDC +1) samples t=1.
         glBegin(GL_QUADS);
@@ -727,6 +832,119 @@ public final class GlDisplaySurface {
         glTexCoord2f(0f, 0f); glVertex2f(-1f, -1f);
         glEnd();
         glDisable(GL_TEXTURE_2D);
+    }
+
+    /**
+     * Uploads (when new) and draws the board frame. Through a chain, or without one when the
+     * picture is not pixel exact, it fills the Amiga picture's viewport; without a chain and
+     * pixel exact it is enlarged by whole factors, square pixels, centred. The overlay goes
+     * on top, after the chain.
+     */
+    private void drawRtg(int cw, int ch) {
+        int w = gRtgW;
+        int h = gRtgH;
+        if (rtgTex == 0) rtgTex = glGenTextures();
+        glBindTexture(GL_TEXTURE_2D, rtgTex);
+        if (rtgTexW != w || rtgTexH != h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0,
+                    GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, 0L);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+            glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, new float[]{0f, 0f, 0f, 1f});
+            rtgTexW = w;
+            rtgTexH = h;
+            newUpload = true;
+        }
+        if (newUpload) {
+            // Rows in reverse order: the texture is upright like ORIG, so the chain and the
+            // passthrough read it the same way.
+            if (rtgBuf == null || rtgBuf.capacity() < w * h) rtgBuf = BufferUtils.createIntBuffer(w * h);
+            rtgBuf.clear();
+            for (int y = h - 1; y >= 0; y--) {
+                rtgBuf.put(rtgScratch, y * w, w);
+            }
+            rtgBuf.flip();
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, rtgBuf);
+            newUpload = false;
+            frameCounter++;
+        }
+
+        RenderChain c = rtgSameShader ? chain : rtgChain;
+        if (c != null) {
+            int[] vp = viewport(frameWidth, frameHeight, cw, ch);
+            try {
+                c.render(rtgTex, w, h, vp[0], vp[1], vp[2], vp[3], frameCounter);
+                drawOverlay(vp[0], vp[1], vp[2], vp[3]);
+                return;
+            } catch (Throwable t) {
+                System.err.println("[GL] Shader execution error, passthrough: " + t);
+                c.dispose();
+                if (c == chain) chain = null; else rtgChain = null;
+            }
+        }
+
+        int vx, vy, vw, vh;
+        int filter = GL_LINEAR;
+        // Overlay rectangle: the Amiga picture's viewport, or the bottom right corner of a
+        // pixel exact picture at its scale.
+        int ox, oy, ow, oh;
+        if (rtgPixelExact) {
+            float aspect = w / (float) h;
+            if (cw / (float) ch > aspect) {
+                vh = ch;
+                vw = Math.round(ch * aspect);
+            } else {
+                vw = cw;
+                vh = Math.round(cw / aspect);
+            }
+            // Enlarged by the largest whole factor that fits, so the pixels stay sharp and
+            // square; shrunk with its proportions when even 1 does not fit.
+            int k = Math.min(cw / w, ch / h);
+            if (k >= 1) {
+                vw = w * k;
+                vh = h * k;
+                filter = GL_NEAREST;
+            }
+            vx = (cw - vw) / 2;
+            vy = (ch - vh) / 2;
+            float scale = vw / (float) w;
+            ow = Math.round(frameWidth * scale);
+            oh = Math.round(frameHeight * scale);
+            ox = vx + vw - ow;
+            oy = vy;
+        } else {
+            int[] vp = viewport(frameWidth, frameHeight, cw, ch);
+            vx = vp[0]; vy = vp[1]; vw = vp[2]; vh = vp[3];
+            ox = vx; oy = vy; ow = vw; oh = vh;
+        }
+        glBindTexture(GL_TEXTURE_2D, rtgTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        drawPassthrough(rtgTex, vx, vy, vw, vh);
+        drawOverlay(ox, oy, ow, oh);
+    }
+
+    /** (Re)builds the chain of the board's picture on the GL thread. Error -> none. */
+    private void rebuildRtgChain() {
+        Path p;
+        synchronized (lock) {
+            p = requestedRtgShader;
+            rtgShaderDirty = false;
+        }
+        if (rtgChain != null) {
+            rtgChain.dispose();
+            rtgChain = null;
+        }
+        if (p == null) {
+            return;
+        }
+        try {
+            rtgChain = RenderChain.build(p);
+            System.out.println("[GL] Graphics board shader: " + p);
+        } catch (Throwable t) {
+            rtgChain = null;
+            System.err.println("[GL] Shader '" + p + "' not loaded for the graphics board: " + t.getMessage());
+        }
     }
 
     /** (Re)builds the shader chain on the GL thread. Error -> passthrough (no crash). */

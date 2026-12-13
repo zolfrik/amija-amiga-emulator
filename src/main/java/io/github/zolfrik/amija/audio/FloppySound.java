@@ -21,12 +21,11 @@
 package io.github.zolfrik.amija.audio;
 
 import io.github.zolfrik.amija.common.AppHome;
+import io.github.zolfrik.amija.hardware.custom.DriveSoundListener;
 
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioInputStream;
 import javax.sound.sampled.AudioSystem;
-import javax.sound.sampled.Clip;
-import javax.sound.sampled.FloatControl;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -36,33 +35,29 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BooleanSupplier;
 
 /**
  * PURELY COSMETIC emulation of the floppy drive sounds (head click, motor hum, spin-up,
- * disk "snatch"), ENTIRELY DECOUPLED from the emulation and from Paula's audio pipeline.
+ * disk "snatch"), ENTIRELY DECOUPLED from the emulation.
  *
- * <p>For this feature PERFORMANCE has absolute priority over accuracy.
+ * <p>The sounds are mixed in software into the stream that reaches the host's sound device
+ * ({@link #mixInto}), by the thread that pulls that stream: the local sound line or an
+ * external device. The emulator therefore holds a single output line, whatever the number
+ * of drives; a device that accepts few streams at a time cannot be taken by the drive
+ * sounds before the machine's own audio gets it.
  * <ul>
- *   <li>The WAV samples are loaded and decoded once (static cache) and played through
- *       {@link javax.sound.sampled.Clip}, handled by the system audio mixer on its own
- *       threads: the emulation thread NEVER does per-sample mixing.</li>
+ *   <li>The WAV samples are loaded and decoded once (static cache).</li>
  *   <li>The events (motor/step/disk) are queued to a single dedicated daemon thread through
  *       a preallocated ring queue, with no task created per event on the emulation
- *       thread.</li>
+ *       thread; the emulation thread never mixes.</li>
  * </ul>
- *
- * <p>When an external route is set ({@link #setExternalRoute}) and active, the same sounds
- * are mixed in software into a stream that another output pulls ({@link #mixInto}), and
- * the clips are muted, so the drive is heard where the rest of the machine's sound is. The
- * emulation thread still does no mixing: the pulling thread does.
  *
  * <p>The whole feature is switched off by a single boolean flag: if no instance is created
  * or hooked up (or if {@code enabled=false}), the {@code FloppyDrive} stays silent at zero
  * cost (just a null check on the events, which are rare anyway). It is enabled only in
  * {@code Amija}.
  */
-public final class FloppySound {
+public final class FloppySound implements DriveSoundListener {
 
     /** Sample variant to use (file prefix: drive_<type>_<VARIANT>.wav). */
     private static final String VARIANT = "A500";
@@ -76,10 +71,8 @@ public final class FloppySound {
     private static final Path SAMPLE_DIR = AppHome.resolve("floppysounds");
 
     // The samples are normalised to signed 16-bit mono little-endian PCM, KEEPING the file's
-    // NATIVE sample rate (the files may mix rates, e.g. click=48 kHz, others=44.1 kHz).
-    // Avoiding sample-rate conversion matters: the JVM's default converters often do NOT
-    // support it, while normalising encoding/channels alone is always available (and here it
-    // is in fact an identity, since the files are already 16-bit mono LE).
+    // NATIVE sample rate (the files may mix rates, e.g. click=48 kHz, others=44.1 kHz); the
+    // mix resamples them to the rate of the stream it is added to.
     private static final int FRAME_BYTES = 2; // mono 16-bit
 
     /** Decoded sample: format (with its native rate) + raw PCM. */
@@ -87,19 +80,15 @@ public final class FloppySound {
 
     /** Length of a single click taken from the WAV (frames). ~63 ms at 44.1 kHz. */
     private static final int CLICK_FRAMES = 2800;
-    private static final int CLICK_POOL = 6;   // clicks that can overlap during a seek
+    private static final int MAX_ONE_SHOTS = 12; // clicks that can overlap during a seek
     private static final int EVENT_QUEUE_SIZE = 128;
     private static final int EVENT_MOTOR = 1;
     private static final int EVENT_STEP = 2;
     private static final int EVENT_DISK = 3;
-    private static final int EVENT_GAIN = 4;
     private static final int EVENT_CLOSE = 5;
-    private static final int EVENT_ROUTE = 6;
-    /** How often the worker looks at the external route while no event arrives. */
-    private static final long ROUTE_POLL_MS = 50;
 
     /**
-     * Default attenuation applied to every clip (dB) so the game audio is not drowned. A
+     * Default attenuation applied to every sound (dB) so the game audio is not drowned. A
      * negative value = quieter (every -6 dB roughly halves the perceived volume). Can be
      * overridden from the constructor or at run time with {@link #setGainDb}.
      */
@@ -108,37 +97,22 @@ public final class FloppySound {
     // Static cache of the decoded samples (shared between instances): loaded only once.
     private static final Map<String, Sample> SAMPLE_CACHE = new HashMap<>();
 
-    private final boolean active;          // false => istanza inerte (no audio / disabilitata)
-    private volatile float gainDb;         // attenuazione corrente in dB (configurabile)
+    private final boolean active;          // false => inert instance (no samples / disabled)
+    private volatile float gainDb;         // current attenuation in dB
     private final Object eventLock = new Object();
     private final int[] eventTypes = new int[EVENT_QUEUE_SIZE];
     private final int[] eventFlags = new int[EVENT_QUEUE_SIZE];
-    private final float[] eventValues = new float[EVENT_QUEUE_SIZE];
     private int eventHead;
     private int eventTail;
     private int eventSize;
     private volatile boolean workerRunning;
     private Thread worker;
 
-    private Clip startupClip;
-    private Clip snatchClip;
-    private Clip spinClip;                  // motor with a disk
-    private Clip spinNdClip;                // motor without a disk (falls back to spinClip if absent)
-    private Clip[] clickPool;
-    private int clickIdx;
-
     // Internal state (mutated only on the worker thread).
     private boolean spinning;
     private boolean hasDisk;
-    private Clip currentSpin;
 
-    // External route: whether the software mix is wanted, and whether the clips are muted.
-    private volatile BooleanSupplier route;
-    private boolean routeActive;            // worker thread only
-    private boolean clipsMuted;             // worker thread only
-
-    // Software voices for the external route. The worker sets them, the pulling thread
-    // plays them; both under mixLock.
+    // Voices. The worker sets them, the pulling thread plays them; both under mixLock.
     private final Object mixLock = new Object();
     private Pcm startupPcm;
     private Pcm snatchPcm;
@@ -167,7 +141,7 @@ public final class FloppySound {
         boolean ok = false;
         if (enabled) {
             try {
-                Sample click   = loadSample("drive_click_"   + VARIANT);
+                Sample click    = loadSample("drive_click_"   + VARIANT);
                 Sample spin     = loadSample("drive_spin_"    + VARIANT);
                 Sample spinNd   = loadSample("drive_spinnd_"  + VARIANT); // often absent for the A500
                 Sample startup  = loadSample("drive_startup_" + VARIANT);
@@ -177,34 +151,18 @@ public final class FloppySound {
                 snatchPcm = Pcm.of(snatch);
                 spinPcm = Pcm.of(spin);
                 spinNdPcm = spinNd != null ? Pcm.of(spinNd) : spinPcm;
-
-                startupClip = makeClip(startup);
-                snatchClip  = makeClip(snatch);
-                spinClip    = makeClip(spin);
-                spinNdClip  = (spinNd != null) ? makeClip(spinNd) : spinClip;
-
-                Sample oneClick = extractClick(click);
-                if (oneClick != null) {
-                    clickPool = new Clip[CLICK_POOL];
-                    for (int i = 0; i < CLICK_POOL; i++) clickPool[i] = makeClip(oneClick);
-                    clickPcm = Pcm.of(oneClick);
-                }
+                clickPcm = Pcm.of(extractClick(click));
 
                 // At least one sample loaded: the feature is active.
-                ok = (startupClip != null || spinClip != null || clickPool != null);
+                ok = (startupPcm != null || spinPcm != null || clickPcm != null);
                 if (ok) {
                     workerRunning = true;
-                    worker = new Thread(new Runnable() {
-                        @Override
-                        public void run() {
-                            workerLoop();
-                        }
-                    }, "floppy-sound");
+                    worker = new Thread(this::workerLoop, "floppy-sound");
                     worker.setDaemon(true);
                     worker.start();
                 }
             } catch (Throwable t) {
-                // No audio device, missing resources, etc.: the feature is silently inactive.
+                // Missing resources, etc.: the feature is silently inactive.
                 System.out.println("[FLOPPYSND] disabled (init failed): " + t);
                 ok = false;
             }
@@ -215,51 +173,38 @@ public final class FloppySound {
     // -- Event API (called by the emulation thread: enqueue on the ring buffer) --
 
     /** Motor on/off. {@code hasDisk} = a disk is in the drive. */
+    @Override
     public void onMotor(boolean running, boolean hasDisk) {
         if (!active) return;
-        enqueueEvent(EVENT_MOTOR, (running ? 1 : 0) | (hasDisk ? 2 : 0), 0.0f);
+        enqueueEvent(EVENT_MOTOR, (running ? 1 : 0) | (hasDisk ? 2 : 0));
     }
 
     /** Head step pulse (one click). */
+    @Override
     public void onStep() {
         if (!active) return;
-        enqueueEvent(EVENT_STEP, 0, 0.0f);
+        enqueueEvent(EVENT_STEP, 0);
     }
 
     /** Disk insertion/ejection. */
+    @Override
     public void onDiskChange(boolean inserted) {
         if (!active) return;
-        enqueueEvent(EVENT_DISK, inserted ? 1 : 0, 0.0f);
+        enqueueEvent(EVENT_DISK, inserted ? 1 : 0);
     }
 
-    /**
-     * Sets the volume of the drive sounds at run time (dB, negative = quieter). Applied to
-     * every clip on the audio thread; values outside the control's range are clamped
-     * automatically.
-     */
+    /** Sets the volume of the drive sounds at run time (dB, negative = quieter). */
     public void setGainDb(float db) {
-        if (!active) return;
-        enqueueEvent(EVENT_GAIN, 0, db);
+        gainDb = db;
     }
 
-    /** Volume corrente in dB. */
+    /** Current volume in dB. */
     public float getGainDb() { return gainDb; }
 
     /**
-     * Sets the external route ({@code null} removes it). While {@code active} answers true,
-     * the clips are muted and the sounds reach whoever calls {@link #mixInto}; while it
-     * answers false, the clips play as usual. Polled by the worker thread.
-     */
-    public void setExternalRoute(BooleanSupplier active) {
-        if (!this.active) return;
-        route = active;
-        enqueueEvent(EVENT_ROUTE, 0, 0.0f);
-    }
-
-    /**
      * Adds the drive sounds to {@code frames} interleaved stereo signed 16-bit little-endian
-     * samples at {@code rate} Hz, saturating. Called by the thread that pulls the external
-     * stream; adds nothing while the route is not active.
+     * samples at {@code rate} Hz, saturating. Called by the thread that pulls the stream
+     * toward the host's sound device.
      */
     public void mixInto(byte[] pcm, int frames, int rate) {
         if (!active || rate <= 0) return;
@@ -294,10 +239,10 @@ public final class FloppySound {
         pcm[o + 1] = (byte) (v >> 8);
     }
 
-    /** Releases the thread and the audio lines. */
+    /** Releases the thread. */
     public void close() {
         if (!active) return;
-        enqueueEvent(EVENT_CLOSE, 0, 0.0f);
+        enqueueEvent(EVENT_CLOSE, 0);
         if (Thread.currentThread() != worker) {
             try {
                 worker.join(1000);
@@ -309,7 +254,7 @@ public final class FloppySound {
 
     // -- Logic (run on the worker thread) ---------------------------------------------
 
-    private void enqueueEvent(int type, int flags, float value) {
+    private void enqueueEvent(int type, int flags) {
         synchronized (eventLock) {
             if (!workerRunning) return;
             if (eventSize == EVENT_QUEUE_SIZE) {
@@ -320,7 +265,6 @@ public final class FloppySound {
             }
             eventTypes[eventTail] = type;
             eventFlags[eventTail] = flags;
-            eventValues[eventTail] = value;
             eventTail = (eventTail + 1) & (EVENT_QUEUE_SIZE - 1);
             eventSize++;
             eventLock.notifyAll();
@@ -331,49 +275,32 @@ public final class FloppySound {
         while (true) {
             int type;
             int flags;
-            float value;
             synchronized (eventLock) {
                 while (workerRunning && eventSize == 0) {
                     try {
-                        if (route != null || routeActive) {
-                            // A timed wait, so a route that changes on its own is followed.
-                            eventLock.wait(ROUTE_POLL_MS);
-                            if (eventSize == 0) break;
-                        } else {
-                            eventLock.wait();
-                        }
+                        eventLock.wait();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         workerRunning = false;
-                        break;
                     }
                 }
-                if (!workerRunning && eventSize == 0) return;
-                if (eventSize == 0) {
-                    type = EVENT_ROUTE;
-                    flags = 0;
-                    value = 0.0f;
-                } else {
-                    type = eventTypes[eventHead];
-                    flags = eventFlags[eventHead];
-                    value = eventValues[eventHead];
-                    eventTypes[eventHead] = 0;
-                    eventHead = (eventHead + 1) & (EVENT_QUEUE_SIZE - 1);
-                    eventSize--;
-                }
+                if (eventSize == 0) return;
+                type = eventTypes[eventHead];
+                flags = eventFlags[eventHead];
+                eventTypes[eventHead] = 0;
+                eventHead = (eventHead + 1) & (EVENT_QUEUE_SIZE - 1);
+                eventSize--;
             }
 
             switch (type) {
                 case EVENT_MOTOR -> doMotor((flags & 1) != 0, (flags & 2) != 0);
-                case EVENT_STEP -> doStep();
+                case EVENT_STEP -> play(clickPcm);
                 case EVENT_DISK -> doDiskChange((flags & 1) != 0);
-                case EVENT_GAIN -> {
-                    gainDb = value;
-                    applyGainAll();
-                }
-                case EVENT_ROUTE -> checkRoute();
                 case EVENT_CLOSE -> {
-                    closeResources();
+                    synchronized (mixLock) {
+                        spinVoice = null;
+                        oneShots.clear();
+                    }
                     synchronized (eventLock) {
                         workerRunning = false;
                         eventHead = eventTail = eventSize = 0;
@@ -385,92 +312,43 @@ public final class FloppySound {
         }
     }
 
-    private void closeResources() {
-        stopSpin();
-        closeClip(startupClip);
-        closeClip(snatchClip);
-        closeClip(spinClip);
-        if (spinNdClip != spinClip) closeClip(spinNdClip);
-        if (clickPool != null) for (Clip c : clickPool) closeClip(c);
-    }
-
     private void doMotor(boolean running, boolean disk) {
-        checkRoute();
         this.hasDisk = disk;
         if (running) {
             if (!spinning) {
                 spinning = true;
-                playOnce(startupClip);
-                playSoft(startupPcm);
+                play(startupPcm);
             }
-            startSpin();
         } else {
             spinning = false;
-            stopSpin();
-            stop(startupClip);
-            stopSoft(startupPcm);
+            synchronized (mixLock) {
+                oneShots.removeIf(v -> v.pcm == startupPcm);
+            }
         }
-        updateSoftSpin();
-    }
-
-    private void doStep() {
-        checkRoute();
-        if (clickPool == null) return;
-        Clip c = clickPool[clickIdx];
-        clickIdx = (clickIdx + 1) % clickPool.length;
-        playOnce(c);
-        playSoft(clickPcm);
+        updateSpin();
     }
 
     private void doDiskChange(boolean inserted) {
-        checkRoute();
         boolean wasDisk = this.hasDisk;
         this.hasDisk = inserted;
         if (inserted && !wasDisk) {
-            playOnce(snatchClip);
-            playSoft(snatchPcm);
+            play(snatchPcm);
         }
-        if (spinning) startSpin(); // switch to the right loop (with/without disk)
-        updateSoftSpin();
+        updateSpin(); // switch to the right loop (with/without disk)
     }
 
-    /**
-     * Follows the external route: while it is active the clips are muted and the software
-     * voices play; when it stops, the clips are heard again and the voices are dropped.
-     */
-    private void checkRoute() {
-        BooleanSupplier r = route;
-        boolean now = r != null && r.getAsBoolean();
-        if (now == routeActive) return;
-        routeActive = now;
+    private void play(Pcm p) {
+        if (p == null) return;
         synchronized (mixLock) {
-            oneShots.clear();
-        }
-        updateSoftSpin();
-        if (clipsMuted != now) {
-            clipsMuted = now;
-            applyGainAll();
-        }
-    }
-
-    private void playSoft(Pcm p) {
-        if (!routeActive || p == null) return;
-        synchronized (mixLock) {
-            if (oneShots.size() >= CLICK_POOL * 2) oneShots.remove(0);
+            if (oneShots.size() >= MAX_ONE_SHOTS) oneShots.remove(0);
             oneShots.add(new Voice(p, false));
         }
     }
 
-    private void stopSoft(Pcm p) {
-        synchronized (mixLock) {
-            oneShots.removeIf(v -> v.pcm == p);
-        }
-    }
-
-    /** The software motor loop: the right sample while the motor runs and the route is on. */
-    private void updateSoftSpin() {
+    /** The motor loop: the right sample while the motor runs. */
+    private void updateSpin() {
         Pcm target = null;
-        if (routeActive && spinning) {
+        if (spinning) {
             target = hasDisk ? spinPcm : spinNdPcm;
             if (target == null) target = spinPcm != null ? spinPcm : spinNdPcm;
         }
@@ -483,71 +361,7 @@ public final class FloppySound {
         }
     }
 
-    private void startSpin() {
-        Clip target = hasDisk ? spinClip : spinNdClip;
-        if (target == null) target = (spinClip != null) ? spinClip : spinNdClip;
-        if (target == null) return;
-        if (currentSpin == target && target.isRunning()) return;
-        stopSpin();
-        currentSpin = target;
-        target.setFramePosition(0);
-        target.loop(Clip.LOOP_CONTINUOUSLY);
-    }
-
-    private void stopSpin() {
-        if (currentSpin != null) currentSpin.stop();
-        currentSpin = null;
-    }
-
-    private static void playOnce(Clip c) {
-        if (c == null) return;
-        c.stop();
-        c.setFramePosition(0);
-        c.start();
-    }
-
-    private static void stop(Clip c) {
-        if (c != null && c.isRunning()) c.stop();
-    }
-
-    private static void closeClip(Clip c) {
-        if (c == null) return;
-        try { c.stop(); c.close(); } catch (RuntimeException ignored) {}
-    }
-
     // -- Sample loading -----------------------------------------------------------
-
-    private Clip makeClip(Sample s) {
-        if (s == null || s.pcm() == null || s.pcm().length == 0) return null;
-        try {
-            Clip clip = AudioSystem.getClip();
-            clip.open(s.fmt(), s.pcm(), 0, s.pcm().length);
-            applyGain(clip);
-            return clip;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private void applyGain(Clip clip) {
-        if (clip == null) return;
-        try {
-            if (clip.isControlSupported(FloatControl.Type.MASTER_GAIN)) {
-                FloatControl g = (FloatControl) clip.getControl(FloatControl.Type.MASTER_GAIN);
-                g.setValue(clipsMuted ? g.getMinimum()
-                        : Math.max(g.getMinimum(), Math.min(g.getMaximum(), gainDb)));
-            }
-        } catch (RuntimeException ignored) {}
-    }
-
-    /** Reapplies the current gain to every open clip. */
-    private void applyGainAll() {
-        applyGain(startupClip);
-        applyGain(snatchClip);
-        applyGain(spinClip);
-        if (spinNdClip != spinClip) applyGain(spinNdClip);
-        if (clickPool != null) for (Clip c : clickPool) applyGain(c);
-    }
 
     /**
      * Loads a WAV from {@link #SAMPLE_DIR} and normalises it to signed 16-bit mono

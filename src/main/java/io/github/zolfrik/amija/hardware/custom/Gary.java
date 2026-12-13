@@ -126,6 +126,8 @@ public final class Gary {
         RTC,
         AUTOCONFIG,
         HD_CONTROLLER, // Zorro II board of the hard disk controller (exprom + ports)
+        RTG_VRAM,      // the RTG board's video memory
+        RTG_REGS,      // the RTG board's register page
         GAYLE,         // A1200: Gayle's IDE/PCMCIA registers and ID register
         EXT_ROM,       // CD32: the extended ROM at $E00000, its mirror and the overlay
         AKIKO,         // CD32: Akiko's registers at $B80000
@@ -603,18 +605,29 @@ public final class Gary {
     // Configurazione
     // =========================================================================
 
+    /** Counts the changes of the address map, so that a user of the map can tell it changed. */
+    private transient int mapVersion;
+
+    /** The number of changes of the address map so far. */
+    public int mapVersion() {
+        return mapVersion;
+    }
+
     public void addRegion(Region r) {
+        mapVersion++;
         regions.add(Objects.requireNonNull(r));
         rebuildPageLut();
     }
 
     public void clearRegions() {
+        mapVersion++;
         regions.clear();
         rebuildPageLut();
     }
 
     /** Removes every region with the given target and rebuilds the LUT. */
     public void removeRegionsByTarget(Target t) {
+        mapVersion++;
         boolean changed = regions.removeIf(r -> r.target == t);
         if (changed) rebuildPageLut();
     }
@@ -627,6 +640,7 @@ public final class Gary {
      * accesses to the AUTOCONFIG target.
      */
     public void setFastRamPresent(boolean present) {
+        mapVersion++;
         setAutoconfigSpacePresent(present);
     }
 
@@ -637,6 +651,7 @@ public final class Gary {
      * addresses.
      */
     public void setAutoconfigSpacePresent(boolean present) {
+        mapVersion++;
         removeRegionsByTarget(Target.AUTOCONFIG);
         if (present) {
             RegionRules rr = new RegionRules();
@@ -653,6 +668,7 @@ public final class Gary {
      * takes its own page.
      */
     public void mapHdController(int base) {
+        mapVersion++;
         RegionRules rr = new RegionRules();
         rr.generateAddressErrorOnOddWord = false;
         addRegion(new Region(base, base + 0xFFFF, Target.HD_CONTROLLER, "CS_HD", rr));
@@ -660,6 +676,7 @@ public final class Gary {
 
     /** Removes every hard disk controller page (reset). */
     public void unmapHdControllers() {
+        mapVersion++;
         removeRegionsByTarget(Target.HD_CONTROLLER);
     }
 
@@ -674,6 +691,7 @@ public final class Gary {
      * here, because the size comes from the board, not from the user.
      */
     public void mapFastRam(int base, int sizeBytes) {
+        mapVersion++;
         removeRegionsByTarget(Target.FAST_RAM);
         if (sizeBytes <= 0) return;
         // Fast RAM: asynchronous, no wait states (immediate DTACK), no DMA.
@@ -681,12 +699,38 @@ public final class Gary {
         addRegion(new Region(base, base + sizeBytes - 1, Target.FAST_RAM, "CS_FAST", rr, sizeBytes));
     }
 
+    /** Maps the RTG board's video memory at the base address AutoConfig gave it. */
+    public void mapRtgMemory(int base, int sizeBytes) {
+        mapVersion++;
+        removeRegionsByTarget(Target.RTG_VRAM);
+        RegionRules rr = new RegionRules();
+        addRegion(new Region(base, base + sizeBytes - 1, Target.RTG_VRAM, "CS_RTGMEM", rr, sizeBytes));
+    }
+
+    /** Maps the RTG board's 64 KB register page. */
+    public void mapRtgRegisters(int base) {
+        mapVersion++;
+        removeRegionsByTarget(Target.RTG_REGS);
+        RegionRules rr = new RegionRules();
+        rr.generateAddressErrorOnOddWord = false;
+        addRegion(new Region(base, base + 0xFFFF, Target.RTG_REGS, "CS_RTGREG", rr));
+    }
+
+    /** Removes both RTG board regions (reset). */
+    public void unmapRtg() {
+        mapVersion++;
+        removeRegionsByTarget(Target.RTG_VRAM);
+        removeRegionsByTarget(Target.RTG_REGS);
+    }
+
     /** Removes the Fast RAM region (e.g. at reset, before reconfiguration). */
     public void unmapFastRam() {
+        mapVersion++;
         removeRegionsByTarget(Target.FAST_RAM);
     }
 
     public void setSlowRamPresent(boolean present) {
+        mapVersion++;
         this.slowRamPresent = present;
     }
 
@@ -705,6 +749,7 @@ public final class Gary {
      * Kickstart mirror at {@code $E00000}.
      */
     public void setGayleDecode(boolean on) {
+        mapVersion++;
         this.gayleDecode = on;
     }
 
@@ -718,6 +763,7 @@ public final class Gary {
      * the reset behave as on the A1200, the map differs as {@link #route} describes.
      */
     public void setCd32Board(int extRomSize) {
+        mapVersion++;
         if (extRomSize <= 0 || (extRomSize & (extRomSize - 1)) != 0 || extRomSize > 512 * 1024) {
             throw new IllegalArgumentException("Invalid extended ROM size: " + extRomSize);
         }
@@ -746,6 +792,7 @@ public final class Gary {
      * shows it at {@code $000000}.
      */
     public void setCdtvBoard(int extRomSize, boolean resetRom) {
+        mapVersion++;
         if (extRomSize <= 0 || (extRomSize & (extRomSize - 1)) != 0 || extRomSize > 512 * 1024) {
             throw new IllegalArgumentException("Invalid extended ROM size: " + extRomSize);
         }
@@ -761,6 +808,7 @@ public final class Gary {
 
     /** Maps the CDTV DMAC's 64 KB page at the base address AutoConfig gave it. */
     public void mapCdtvDmac(int base) {
+        mapVersion++;
         removeRegionsByTarget(Target.CDTV_DMAC);
         RegionRules rr = new RegionRules();
         rr.generateAddressErrorOnOddWord = false;
@@ -768,6 +816,7 @@ public final class Gary {
     }
 
     public void unmapCdtvDmac() {
+        mapVersion++;
         removeRegionsByTarget(Target.CDTV_DMAC);
     }
 
@@ -791,6 +840,7 @@ public final class Gary {
      * measures its size.
      */
     public void setSlowRamSize(int sizeBytes) {
+        mapVersion++;
         int size = Math.max(0, sizeBytes);
         for (Region r : regions) {
             if (r.target == Target.SLOW_RAM) r.physicalSize = size;
@@ -812,6 +862,7 @@ public final class Gary {
      * appended tails and duplicated halves of dumps.
      */
     public void setRomSize(int size) {
+        mapVersion++;
         if (size <= 0 || (size & (size - 1)) != 0 || size > 512 * 1024) {
             throw new IllegalArgumentException(
                 "Invalid ROM size: " + size
@@ -844,6 +895,7 @@ public final class Gary {
      * Valid values: powers of two (e.g. 524288 = 512 KB, 2097152 = 2 MB).
      */
     public void setChipRamSize(int size) {
+        mapVersion++;
         if (size <= 0 || (size & (size - 1)) != 0) {
             throw new IllegalArgumentException(
                 "Invalid Chip RAM size: " + size + " (must be a power of two)");
@@ -937,6 +989,7 @@ public final class Gary {
      * {@link #route}).
      */
     public void reset() {
+        mapVersion++;
         resetOverlay();
         this.ciaOwnsOvl     = false;  // at reset CIA-A does not drive /OVL yet
         this.kbResetLine    = false;
@@ -1454,6 +1507,7 @@ public final class Gary {
     // =========================================================================
 
     public void clearMapAndLoadDefaultA500() {
+        mapVersion++;
         clearRegions();
         Gary g = Gary.defaultA500();
         this.regions.addAll(g.regions);

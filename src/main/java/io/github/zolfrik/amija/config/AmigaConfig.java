@@ -89,6 +89,7 @@ public final class AmigaConfig {
     private static final String K_AUTO_KS_IDX = "auto.kickstart.index";
     // Derived from the folder by refreshKickstartFolder(), one per role.
     private static final String K_AUTO_KS13   = "auto.kickstart13.path";
+    private static final String K_AUTO_KS205  = "auto.kickstart205.path";
     private static final String K_AUTO_KS31   = "auto.kickstart31.path";
     private static final String K_AUTO_KS31_A1200 = "auto.kickstart31.a1200.path";
     private static final String K_AUTO_CD32_KS    = "auto.cd32.kickstart.path";
@@ -96,7 +97,7 @@ public final class AmigaConfig {
     private static final String K_AUTO_CDTV_EXT   = "auto.cdtv.extrom.path";
     /** Derived keys, in the order of {@link KickstartFolder.Role}. */
     private static final String[] AUTO_ROM_KEYS = {
-            K_AUTO_KS13, K_AUTO_KS31, K_AUTO_KS31_A1200, K_AUTO_CD32_KS, K_AUTO_CD32_EXT,
+            K_AUTO_KS13, K_AUTO_KS205, K_AUTO_KS31, K_AUTO_KS31_A1200, K_AUTO_CD32_KS, K_AUTO_CD32_EXT,
             K_AUTO_CDTV_EXT };
 
     private static final String K_KICKSTART   = "kickstart.path";
@@ -106,12 +107,19 @@ public final class AmigaConfig {
     private static final String K_DRIVE_EN    = "drive.df%d.enabled";
     private static final String K_DRIVE_DISK  = "drive.df%d.disk";
     private static final String K_DRIVE_RO    = "drive.df%d.readonly";
-    private static final String K_HD_EN       = "hd.%s.enabled";
-    private static final String K_HD_DISK     = "hd.%s.disk";
-    private static final String K_HD_RO       = "hd.%s.readonly";
+    private static final String K_HD_TYPE     = "hd.%d.type";
+    private static final String K_HD_PATH     = "hd.%d.path";
+    private static final String K_HD_RO       = "hd.%d.readonly";
+    private static final String K_HD_DEVICE   = "hd.%d.device";
+    private static final String K_HD_VOLUME   = "hd.%d.volume";
+    private static final String K_HD_BOOTPRI  = "hd.%d.bootpri";
     private static final String K_WHDLOAD_EN   = "whdload.enabled";
     private static final String K_WHDLOAD_FILE = "whdload.file";
     private static final String K_CD_IMAGE     = "cd.image";
+    private static final String K_CDROM_IMAGE    = "cdrom.image";
+    private static final String K_CDROM_ENABLED  = "cdrom.enabled";
+    private static final String K_RTG_VRAM       = "rtg.vram.kb";
+    private static final String K_RTG_MONITOR    = "rtg.monitor.install";
     private static final String K_CD32_EXTROM  = "cd32.extrom.path";
     private static final String K_CD32_KEYBOARD = "cd32.keyboard";
     private static final String K_CDTV_EXTROM  = "cdtv.extrom.path";
@@ -123,8 +131,33 @@ public final class AmigaConfig {
     private static final String K_LAST_HDF_DIR    = "chooser.hdf.lastDirectory";
     private static final String K_LAST_WHDLOAD_DIR = "chooser.whdload.lastDirectory";
 
-    /** Hard disk units: index 0 = master, index 1 = slave. */
-    public static final String[] HD_UNITS = { "master", "slave" };
+    /** Boot priority that never boots: the volume is mounted, but not a boot candidate. */
+    public static final int NO_BOOT = -128;
+
+    /**
+     * Hard disk units, 0 to 3. Each holds either a hard disk image or a host folder
+     * ({@link HdKind}); an empty path leaves the unit unused.
+     */
+    public static final int HD_SLOTS = 4;
+
+    /** What a hard disk unit holds. */
+    public enum HdKind {
+        /** A hard disk image (.hdf), on its own Zorro II controller. */
+        HDF("hdf"),
+        /** A folder of the host, an AmigaDOS volume served by the AmiJa bridge board. */
+        FOLDER("folder");
+
+        /** The value of {@code hd.N.type}. */
+        public final String key;
+
+        HdKind(String key) {
+            this.key = key;
+        }
+
+        static HdKind of(String key) {
+            return FOLDER.key.equalsIgnoreCase(key == null ? "" : key.trim()) ? FOLDER : HDF;
+        }
+    }
     private static final String K_SND_VOLUME  = "floppy.sound.volume";
     private static final String K_LEDS        = "leds.visible";
     /** Host device plugged into a game port: {@code input.port0.device} / {@code input.port1.device}. */
@@ -145,6 +178,9 @@ public final class AmigaConfig {
     private static final String K_MONITOR = "video.monitor";
     private static final String K_RENDERER = "video.renderer";
     private static final String K_SHADER = "video.shader";
+    private static final String K_SHADER_RTG = "video.shader.rtg";
+    /** Value of {@code video.shader.rtg}: the graphics board's picture uses {@code video.shader}. */
+    public static final String RTG_SHADER_SAME = "same";
     /** State slot "Save state" and "Load state" act on (1..5). */
     private static final String K_STATE_SLOT = "savestate.slot";
     /** Seconds of rewind history kept while playing; 0 = rewind off. */
@@ -183,6 +219,12 @@ public final class AmigaConfig {
     private static final String K_MISTER_AUDIOLEAD = "mister.audiolead";
     private static final String K_MISTER_INPUTS = "mister.inputs";
     private static final String K_MISTER_EXPERT = "mister.expert";
+    // CRT on a second output of the PC (docs/real-crt-native-plan.md section 10)
+    private static final String K_CRT_DISPLAY = "crt.display";
+    private static final String K_CRT_SUPERRES = "crt.superres";
+    private static final String K_CRT_INTERLACE = "crt.interlace";
+    private static final String K_CRT_HSHIFT = "crt.hshift";
+    private static final String K_CRT_VSHIFT = "crt.vshift";
     private static final String K_SERIAL_MODE = "serial.mode";
     private static final String K_SERIAL_ADDRESS = "serial.link.address";
     private static final String K_SERIAL_PORT = "serial.link.port";
@@ -494,9 +536,9 @@ public final class AmigaConfig {
                 out.put(key, c.props.getProperty(key, ""));
             }
         }
-        for (String unit : HD_UNITS) {
-            for (String k : new String[] { K_HD_EN, K_HD_DISK, K_HD_RO }) {
-                String key = String.format(k, unit);
+        for (int u = 0; u < HD_SLOTS; u++) {
+            for (String k : new String[] { K_HD_TYPE, K_HD_PATH, K_HD_RO }) {
+                String key = String.format(k, u);
                 out.put(key, c.props.getProperty(key, ""));
             }
         }
@@ -608,12 +650,19 @@ public final class AmigaConfig {
             p.setProperty(String.format(K_DRIVE_DISK, i), "");
             p.setProperty(String.format(K_DRIVE_RO, i), "false");
         }
-        // Hard disks (master/slave): absent by default.
-        for (String unit : HD_UNITS) {
-            p.setProperty(String.format(K_HD_EN, unit), "false");
-            p.setProperty(String.format(K_HD_DISK, unit), "");
-            p.setProperty(String.format(K_HD_RO, unit), "false");
+        // Hard disk units (images or host folders) and the CD-ROM drive: none by default.
+        for (int u = 0; u < HD_SLOTS; u++) {
+            p.setProperty(String.format(K_HD_TYPE, u), HdKind.HDF.key);
+            p.setProperty(String.format(K_HD_PATH, u), "");
+            p.setProperty(String.format(K_HD_RO, u), "false");
+            p.setProperty(String.format(K_HD_DEVICE, u), "");
+            p.setProperty(String.format(K_HD_VOLUME, u), "");
+            p.setProperty(String.format(K_HD_BOOTPRI, u), "0");
         }
+        p.setProperty(K_CDROM_IMAGE, "");
+        p.setProperty(K_CDROM_ENABLED, "false");
+        p.setProperty(K_RTG_VRAM, "0");
+        p.setProperty(K_RTG_MONITOR, "true");
         // WHDLoad: absent by default.
         p.setProperty(K_WHDLOAD_EN, "false");
         p.setProperty(K_WHDLOAD_FILE, "");
@@ -658,6 +707,7 @@ public final class AmigaConfig {
         p.setProperty(K_MONITOR, "0");                   // 0 = monitor principale
         p.setProperty(K_RENDERER, RendererType.SOFTWARE.configValue());
         p.setProperty(K_SHADER, "none");
+        p.setProperty(K_SHADER_RTG, RTG_SHADER_SAME);
         p.setProperty(K_OVERLAY_FPS, "false");           // overlay FPS disattivo
         p.setProperty(K_OVERLAY_FRAMECOUNTER, "false");  // contatore fotogrammi disattivo
         p.setProperty(K_BLITTER_IMMEDIATE, "false");     // immediate blit disattivo (cycle-exact)
@@ -687,6 +737,11 @@ public final class AmigaConfig {
         p.setProperty(K_MISTER_AUDIOLEAD, "40");
         p.setProperty(K_MISTER_INPUTS, "pc");
         p.setProperty(K_MISTER_EXPERT, "false");
+        p.setProperty(K_CRT_DISPLAY, "");
+        p.setProperty(K_CRT_SUPERRES, "1");
+        p.setProperty(K_CRT_INTERLACE, "true");
+        p.setProperty(K_CRT_HSHIFT, "0");
+        p.setProperty(K_CRT_VSHIFT, "0");
         p.setProperty(K_SERIAL_MODE, "off");
         p.setProperty(K_SERIAL_ADDRESS, "");
         p.setProperty(K_SERIAL_PORT, Integer.toString(DEFAULT_SERIAL_PORT));
@@ -795,8 +850,8 @@ public final class AmigaConfig {
      * ticked but empty unit mounts nothing.
      */
     public boolean expandedMediaActive() {
-        for (int unit = 0; unit < HD_UNITS.length; unit++) {
-            if (hdEnabled(unit) && hdDisk(unit) != null) return true;
+        for (int unit = 0; unit < HD_SLOTS; unit++) {
+            if (hdDisk(unit) != null) return true;
         }
         return whdloadEnabled() && whdloadFile() != null;
     }
@@ -811,8 +866,8 @@ public final class AmigaConfig {
         for (int i = 0; i < 4; i++) {
             if (driveEnabled(i) && driveDisk(i) != null) files.add(driveDisk(i));
         }
-        for (int unit = 0; unit < HD_UNITS.length; unit++) {
-            if (hdEnabled(unit) && hdDisk(unit) != null) files.add(hdDisk(unit));
+        for (int unit = 0; unit < HD_SLOTS; unit++) {
+            if (hdDisk(unit) != null) files.add(hdDisk(unit));
         }
         if (whdloadEnabled() && whdloadFile() != null) files.add(whdloadFile());
         if (cdImage() != null) files.add(cdImage());
@@ -873,7 +928,7 @@ public final class AmigaConfig {
         CpuModel cpu = HardwareRules.satisfying(HardwareRules.romFacts(kickstart).cpu(),
                 forcedCpu != null ? forcedCpu : d.cpuModel(this));
         if (forcedCpu == null && whdloadEnabled() && io.github.zolfrik.amija.whdload.WhdLoadManager
-                .requires68020(whdloadFile())) {
+                .requires68020(whdloadFile()) && !cpu.isAtLeast68020()) {
             cpu = CpuModel.M68020;
         }
         return new AutoProfile(kickstart, expanded, aga,
@@ -895,18 +950,23 @@ public final class AmigaConfig {
      * The game database entry for the media in use, or {@code null}: what Auto mode must
      * build differently for this game (see {@link GameDatabase}). A WHDLoad archive is looked
      * up by the names of its slaves, hard disk images by their titles; with no hard disk or
-     * WHDLoad in use, the disks in the floppy drives by their titles.
+     * WHDLoad in use, the disks in the floppy drives by their titles. A CD32 disc is looked up
+     * by its volume identifier; a CDTV has no entries.
      */
     public GameDatabase.Entry gameException() {
         if (!autoEnabled()) return null;
+        if (cdMachine()) {
+            String key = cd32Machine() ? GameDatabase.cdKey(discVolumeId(cdImage())) : null;
+            return key == null ? null : GameDatabase.builtIn().find(GameDatabase.Format.CD, java.util.List.of(key));
+        }
         if (whdloadEnabled() && whdloadFile() != null) {
             return GameDatabase.builtIn().find(GameDatabase.Format.WHDLOAD,
                     io.github.zolfrik.amija.whdload.WhdLoadManager.slaveNames(whdloadFile()));
         }
         if (expandedMediaActive()) {
             java.util.List<String> keys = new java.util.ArrayList<>();
-            for (int unit = 0; unit < HD_UNITS.length; unit++) {
-                if (!hdEnabled(unit) || hdDisk(unit) == null) continue;
+            for (int unit = 0; unit < HD_SLOTS; unit++) {
+                if (hdDisk(unit) == null) continue;
                 String key = GameDatabase.floppyKey(hdDisk(unit));
                 if (key != null) keys.add(key);
             }
@@ -944,8 +1004,8 @@ public final class AmigaConfig {
 
     /** {@code true} if a mounted hard disk image is at least {@link #LARGE_HARD_DISK_BYTES}. */
     public boolean largeHardDiskActive() {
-        for (int unit = 0; unit < HD_UNITS.length; unit++) {
-            if (!hdEnabled(unit) || hdDisk(unit) == null) continue;
+        for (int unit = 0; unit < HD_SLOTS; unit++) {
+            if (hdDisk(unit) == null) continue;
             try {
                 if (Files.size(Path.of(hdDisk(unit))) >= LARGE_HARD_DISK_BYTES) return true;
             } catch (IOException | RuntimeException e) {
@@ -964,8 +1024,8 @@ public final class AmigaConfig {
         GameDatabase.Entry e = gameException();
         if (e == null || e.format() != GameDatabase.Format.HDF || e.companion() == null) return null;
         java.util.List<Path> mounted = new java.util.ArrayList<>();
-        for (int unit = 0; unit < HD_UNITS.length; unit++) {
-            if (hdEnabled(unit) && hdDisk(unit) != null) mounted.add(Path.of(hdDisk(unit)));
+        for (int unit = 0; unit < HD_SLOTS; unit++) {
+            if (hdDisk(unit) != null) mounted.add(Path.of(hdDisk(unit)));
         }
         for (Path disk : mounted) {
             if (!e.matches(GameDatabase.floppyKey(disk.toString()))) continue;
@@ -986,30 +1046,75 @@ public final class AmigaConfig {
     }
 
     /**
-     * {@code true} if one of the active files declares itself AGA in its <b>name</b>: the
-     * word {@code AGA} standing on its own, as the collections write it ({@code (AGA)},
-     * {@code (OCS, AGA)}, {@code _AGA_}, {@code _AGA.lha}), or the word {@code CD32}: a
-     * release made for the CD32 ({@code _CD32.lha}, {@code _CD32_NTSC.lha}) was written for
-     * its AGA chipset, whether or not its WHDLoad slave declares it. Only the file name is
-     * looked at, not the folder: a collection kept in a folder called {@code #AGA} still says
-     * it per file.
+     * {@code true} if one of the active files declares itself AGA in its <b>name</b>, by the
+     * word {@code AGA} or by the word {@code CD32}: a release made for the CD32
+     * ({@code _CD32.lha}, {@code CD32 (1994)}, {@code [CD32 rip]}) was written for its AGA
+     * chipset, whether or not its WHDLoad slave declares it. Only the file name is looked at,
+     * not the folder: a collection kept in a folder called {@code #AGA} still says it per
+     * file. See {@link #namesToken} for what counts as the word.
      */
     public static boolean impliesAga(java.util.List<String> files) {
         for (String f : files) {
             if (f == null) continue;
-            String name = fileName(f).toUpperCase(java.util.Locale.ROOT);
-            if (hasWord(name, "AGA") || hasWord(name, "CD32")) return true;
+            String name = fileName(f);
+            if (namesToken(name, "AGA") || namesToken(name, "CD32")) return true;
         }
         return false;
     }
 
-    /** {@code true} if {@code word} occurs in {@code name} not touching a letter or digit. */
-    private static boolean hasWord(String name, String word) {
-        int n = word.length();
-        for (int i = name.indexOf(word); i >= 0; i = name.indexOf(word, i + 1)) {
-            boolean before = i == 0 || !Character.isLetterOrDigit(name.charAt(i - 1));
-            boolean after = i + n >= name.length() || !Character.isLetterOrDigit(name.charAt(i + n));
-            if (before && after) return true;
+    /**
+     * A dump flag of the TOSEC naming: {@code [cr Group]}, {@code [f AGA Fix]},
+     * {@code [h Ninja's AGA World]}, {@code [t +2]}, {@code [a2]}. Its text names who cracked,
+     * fixed, hacked or trained the dump, not what the software needs: {@code [f AGA]} marks an
+     * OCS game fixed to also run on an AGA machine.
+     */
+    private static final java.util.regex.Pattern DUMP_FLAG = java.util.regex.Pattern.compile(
+            "\\[(?:cr|f|h|t|tr|m|a|b|o|p|u|v)\\d*(?:[ +][^\\]]*)?\\]",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * {@code true} if {@code name} carries {@code token} (written in capitals) as a marker.
+     * Dump flags ({@link #DUMP_FLAG}) are ignored. An occurrence counts when it is
+     * <ul>
+     *   <li>a word of its own, not touching a letter or digit, written in capitals
+     *       ({@code Gloom AGA.hdf}, {@code _AGA_}, {@code OCS-AGA}) or all in lower case
+     *       ({@code gloom_aga.lha});</li>
+     *   <li>a word of its own in any case inside round or square brackets
+     *       ({@code (AGA)}, {@code (OCS, Aga)}, {@code [aga]});</li>
+     *   <li>in capitals glued to the end of a mixed-case word ({@code ShinobiAGA_1.0},
+     *       {@code Doom2AGA}, {@code BansheeAGAVersion}): the letter before it is not a
+     *       capital, the one after it is not a letter, or is a capital that starts a new
+     *       mixed-case word.</li>
+     * </ul>
+     * A capitalised word ({@code Aga}) outside brackets, an occurrence inside a word
+     * ({@code Magazin}, {@code Saga}, {@code Again}) and one inside a word in capitals
+     * ({@code SAGA}, {@code AGAIN}) do not count.
+     */
+    static boolean namesToken(String name, String token) {
+        String text = DUMP_FLAG.matcher(name).replaceAll(" ");
+        String lower = token.toLowerCase(java.util.Locale.ROOT);
+        int n = token.length();
+        int depth = 0;
+        int scanned = 0;
+        for (int i = 0; i + n <= text.length(); i++) {
+            for (; scanned < i; scanned++) {
+                char c = text.charAt(scanned);
+                if (c == '(' || c == '[') depth++;
+                else if ((c == ')' || c == ']') && depth > 0) depth--;
+            }
+            String s = text.substring(i, i + n);
+            if (!s.equalsIgnoreCase(token)) continue;
+            char before = i == 0 ? ' ' : text.charAt(i - 1);
+            char after = i + n >= text.length() ? ' ' : text.charAt(i + n);
+            boolean upper = s.equals(token);
+            if (!Character.isLetterOrDigit(before) && !Character.isLetterOrDigit(after)) {
+                if (upper || s.equals(lower) || depth > 0) return true;
+            } else if (upper && !Character.isUpperCase(before)) {
+                char next = i + n + 1 >= text.length() ? ' ' : text.charAt(i + n + 1);
+                boolean endsHere = !Character.isLetter(after)
+                        || (Character.isUpperCase(after) && Character.isLowerCase(next));
+                if (endsHere) return true;
+            }
         }
         return false;
     }
@@ -1088,20 +1193,41 @@ public final class AmigaConfig {
         return cd32Machine() || cdtvMachine();
     }
 
-    /** Last answer of {@link #discConsole}, valid while the file is unchanged. */
+    /** What a disc says of itself: the console it is made for and its volume identifier. */
+    private record DiscFacts(CdImage.Console console, String volumeId) { }
+
+    /** Last answer of {@link #discFacts}, valid while the file is unchanged. */
     private String discCheckPath;
     private long discCheckStamp;
-    private CdImage.Console discCheckResult;
+    private DiscFacts discCheckResult;
 
-    /** The console a disc is made for; read once per path and file version. */
-    private synchronized CdImage.Console discConsole(String path) {
+    /** What a disc says of itself; read once per path and file version. */
+    private synchronized DiscFacts discFacts(String path) {
         long stamp = fileStamp(path);
         if (!path.equals(discCheckPath) || stamp != discCheckStamp) {
             discCheckPath = path;
             discCheckStamp = stamp;
-            discCheckResult = stamp == -1 ? CdImage.Console.CD32 : CdImage.console(Path.of(path));
+            discCheckResult = stamp == -1 ? new DiscFacts(CdImage.Console.CD32, null) : readDiscFacts(path);
         }
         return discCheckResult;
+    }
+
+    private static DiscFacts readDiscFacts(String path) {
+        try (CdImage image = CdImage.open(Path.of(path))) {
+            return new DiscFacts(image.console(), image.volumeId());
+        } catch (IOException | RuntimeException e) {
+            return new DiscFacts(CdImage.Console.CD32, null);
+        }
+    }
+
+    /** The console a disc is made for ({@link CdImage#console}). */
+    private CdImage.Console discConsole(String path) {
+        return discFacts(path).console();
+    }
+
+    /** The volume identifier of a disc ({@link CdImage#volumeId}), or {@code null}. */
+    private String discVolumeId(String path) {
+        return discFacts(path).volumeId();
     }
 
     /** Last answer of {@link #isCdtvExtRom}, valid while the file is unchanged. */
@@ -1272,12 +1398,28 @@ public final class AmigaConfig {
     /**
      * Fast RAM in KB (default 0 = no Fast RAM). Zorro II expansion with AutoConfig: valid
      * values 0/512/1024/2048/4096/8192 (powers of two from 512 KB to 8 MB). Needed by games
-     * run from hard disk and WHDLoad.
+     * run from hard disk and WHDLoad, and by the CD32 discs made for an expanded CD32: in
+     * Expert a CD32 takes the Fast RAM chosen by hand, in Auto it has none, as sold, unless the
+     * game database names the disc. A CDTV has none; an A500 with an A570 has what was chosen.
      */
     public int fastRamKb() {
         if (a570Machine()) return storedFastRamKb();
+        if (cd32Machine()) return autoEnabled() ? autoCd32FastRamKb() : storedFastRamKb();
         if (cdMachine()) return 0;
-        return autoEnabled() ? autoProfile().fastRamKb() : storedFastRamKb();
+        if (!autoEnabled()) return storedFastRamKb();
+        return autoProfile().fastRamKb();
+    }
+
+    /** Processor of a CD32 in Auto: what the game database names for the disc, else the 68020. */
+    private CpuModel autoCd32Cpu() {
+        GameDatabase.Entry e = gameException();
+        return e == null || e.cpu() == null ? CpuModel.M68020 : e.cpu();
+    }
+
+    /** Fast RAM of a CD32 in Auto: what the game database names for the disc, else none. */
+    private int autoCd32FastRamKb() {
+        GameDatabase.Entry e = gameException();
+        return e == null || e.fastRamKb() == null ? 0 : HardwareRules.fastRamKb(e.fastRamKb());
     }
 
     /** Kickstart chosen by hand (key {@code kickstart.path}), ignored by Auto. */
@@ -1305,8 +1447,12 @@ public final class AmigaConfig {
      * meet; empty if the machine can be built. See {@link HardwareRules#conflicts}.
      */
     public java.util.List<HardwareRules.Conflict> hardwareConflicts() {
-        return HardwareRules.conflicts(HardwareRules.romFacts(kickstartPath()), cpuModel(),
-                expandedMediaActive());
+        java.util.List<HardwareRules.Conflict> out = HardwareRules.conflicts(
+                HardwareRules.romFacts(kickstartPath()), cpuModel(), expandedMediaActive());
+        if (fastRamKb() + rtgVramKb() > HardwareRules.ZORRO_II_KB) {
+            out.add(HardwareRules.Conflict.ZORRO_SPACE);
+        }
+        return out;
     }
 
     /** {@code true} if drive {@code df<index>} (0..3) is connected. */
@@ -1329,23 +1475,168 @@ public final class AmigaConfig {
         return getBool(String.format(K_DRIVE_RO, index), false);
     }
 
-    /** {@code true} if hard disk unit {@code unit} (0=master, 1=slave) is connected. */
-    public boolean hdEnabled(int unit) {
-        return getBool(String.format(K_HD_EN, hdUnitName(unit)), false);
+    // -------------------------------------------------------------------------
+    // Hard disk units: an image or a host folder each
+    // -------------------------------------------------------------------------
+
+    /** What unit {@code unit} (0 to {@link #HD_SLOTS}-1) holds, as stored. */
+    public HdKind hdKind(int unit) {
+        return HdKind.of(props.getProperty(String.format(K_HD_TYPE, hdUnit(unit)), ""));
     }
 
-    /**
-     * Absolute path of the {@code .hdf} file to mount on unit {@code unit} (0=master,
-     * 1=slave), or {@code null} if not configured.
-     */
-    public String hdDisk(int unit) {
-        String v = props.getProperty(String.format(K_HD_DISK, hdUnitName(unit)), "").trim();
+    public void setHdKind(int unit, HdKind kind) {
+        props.setProperty(String.format(K_HD_TYPE, hdUnit(unit)), (kind == null ? HdKind.HDF : kind).key);
+    }
+
+    /** The path stored in unit {@code unit}, image or folder, or {@code null} if empty. */
+    public String hdPath(int unit) {
+        String v = props.getProperty(String.format(K_HD_PATH, hdUnit(unit)), "").trim();
         return v.isEmpty() ? null : v;
     }
 
-    /** {@code true} if the hard disk of unit {@code unit} must be mounted read-only. */
+    public void setHdPath(int unit, String path) {
+        props.setProperty(String.format(K_HD_PATH, hdUnit(unit)), path == null ? "" : path.trim());
+    }
+
+    /**
+     * The {@code .hdf} image mounted on unit {@code unit}, or {@code null} when the unit is
+     * empty or holds a folder.
+     */
+    public String hdDisk(int unit) {
+        return hdKind(unit) == HdKind.HDF ? hdPath(unit) : null;
+    }
+
+    /** {@code true} if unit {@code unit}, image or folder, is mounted read-only. */
     public boolean hdReadOnly(int unit) {
-        return getBool(String.format(K_HD_RO, hdUnitName(unit)), false);
+        return getBool(String.format(K_HD_RO, hdUnit(unit)), false);
+    }
+
+    public void setHdReadOnly(int unit, boolean readOnly) {
+        props.setProperty(String.format(K_HD_RO, hdUnit(unit)), Boolean.toString(readOnly));
+    }
+
+    /**
+     * The host folder mounted on unit {@code unit}, or {@code null} when the unit is empty or
+     * holds an image. Host folders are an Expert setting: with Auto mode on the machine
+     * mounts none, and the folders stay in the configuration for when Expert comes back.
+     */
+    public String hostFolder(int unit) {
+        if (autoEnabled() || hdKind(unit) != HdKind.FOLDER) return null;
+        return hdPath(unit);
+    }
+
+    /** The AmigaDOS device name of a folder unit (without the colon); empty = automatic. */
+    public String hostFolderDevice(int unit) {
+        String v = props.getProperty(String.format(K_HD_DEVICE, hdUnit(unit)), "").trim();
+        if (v.endsWith(":")) v = v.substring(0, v.length() - 1);
+        return v;
+    }
+
+    public void setHostFolderDevice(int unit, String device) {
+        props.setProperty(String.format(K_HD_DEVICE, hdUnit(unit)), device == null ? "" : device);
+    }
+
+    /** The volume name of a folder unit; empty = the folder's name. */
+    public String hostFolderVolume(int unit) {
+        return props.getProperty(String.format(K_HD_VOLUME, hdUnit(unit)), "").trim();
+    }
+
+    public void setHostFolderVolume(int unit, String volume) {
+        props.setProperty(String.format(K_HD_VOLUME, hdUnit(unit)), volume == null ? "" : volume);
+    }
+
+    /**
+     * Boot priority of unit {@code unit} as stored, -128 ({@link #NO_BOOT}: never boots) to
+     * 127. A folder boots at this priority; an image boots unless it is {@link #NO_BOOT},
+     * a partitioned one at the priorities of its own table, one without a table at this one.
+     */
+    public int storedHdBootPriority(int unit) {
+        return Math.max(-128, Math.min(127, getInt(String.format(K_HD_BOOTPRI, hdUnit(unit)), 0)));
+    }
+
+    /**
+     * Effective boot priority of unit {@code unit}: the stored one in Expert; in Auto, where
+     * the boot setting is not shown, every unit may boot, at priority 0 unless the stored
+     * priority says more.
+     */
+    public int hdBootPriority(int unit) {
+        int pri = storedHdBootPriority(unit);
+        return autoEnabled() && pri == NO_BOOT ? 0 : pri;
+    }
+
+    public void setHdBootPriority(int unit, int pri) {
+        props.setProperty(String.format(K_HD_BOOTPRI, hdUnit(unit)), Integer.toString(pri));
+    }
+
+    // -------------------------------------------------------------------------
+    // The CD-ROM drive (the AmiJa bridge board)
+    // -------------------------------------------------------------------------
+
+    /**
+     * True when a floppy machine has a CD-ROM drive ({@code cdrom.enabled}), the device
+     * {@code CD0:}. A CD32 or a CDTV has its own drive and ignores this one.
+     */
+    public boolean cdromEnabled() {
+        return !autoEnabled() && storedCdromEnabled();
+    }
+
+    /** {@code cdrom.enabled} as stored: the CD-ROM drive is an Expert setting, Auto has none. */
+    public boolean storedCdromEnabled() {
+        return Boolean.parseBoolean(props.getProperty(K_CDROM_ENABLED, "false").trim());
+    }
+
+    public void setCdromEnabled(boolean on) {
+        props.setProperty(K_CDROM_ENABLED, Boolean.toString(on));
+    }
+
+    /**
+     * Video memory of the RTG graphics board in KB ({@code rtg.vram.kb}: 0, 1024, 2048 or
+     * 4096; other values round down). 0 means no board. A CD32 or a CDTV has none, and
+     * neither has a machine Auto mode builds: the board is an Expert setting.
+     */
+    public int rtgVramKb() {
+        if (autoEnabled() || cd32Machine() || cdtvMachine()) return 0;
+        return storedRtgVramKb();
+    }
+
+    /** {@code rtg.vram.kb} as stored, rounded to a size the board offers. */
+    public int storedRtgVramKb() {
+        try {
+            return io.github.zolfrik.amija.hardware.custom.RtgBoard.normalizeKb(
+                    Integer.parseInt(props.getProperty(K_RTG_VRAM, "0").trim()));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    public void setRtgVramKb(int kb) {
+        props.setProperty(K_RTG_VRAM, Integer.toString(Math.max(0, kb)));
+    }
+
+    /**
+     * Whether the emulator writes the board's monitor file, {@code DEVS:Monitors/AmiJa}, on
+     * the volumes that have Picasso96 and lack it ({@code rtg.monitor.install}, default true).
+     */
+    public boolean rtgMonitorInstall() {
+        return Boolean.parseBoolean(props.getProperty(K_RTG_MONITOR, "true").trim());
+    }
+
+    public void setRtgMonitorInstall(boolean on) {
+        props.setProperty(K_RTG_MONITOR, Boolean.toString(on));
+    }
+
+    /**
+     * The CD image in the CD-ROM drive ({@code cdrom.image}: a {@code .iso}, a {@code .cue}
+     * or a zip holding one), mounted as a volume named after the disc; {@code null} when the
+     * drive is empty. It can be changed while the machine runs.
+     */
+    public String cdromImage() {
+        String v = props.getProperty(K_CDROM_IMAGE, "").trim();
+        return v.isEmpty() ? null : v;
+    }
+
+    public void setCdromImage(String path) {
+        props.setProperty(K_CDROM_IMAGE, path == null ? "" : path);
     }
 
     /** Last folder used by the .hdf browser, or the empty string if not configured. */
@@ -1408,8 +1699,8 @@ public final class AmigaConfig {
         return props.getProperty(K_LAST_WHDLOAD_DIR, "").trim();
     }
 
-    private static String hdUnitName(int unit) {
-        return HD_UNITS[unit < 0 ? 0 : Math.min(unit, HD_UNITS.length - 1)];
+    private static int hdUnit(int unit) {
+        return unit < 0 ? 0 : Math.min(unit, HD_SLOTS - 1);
     }
 
     /** Last folder used by the floppy browser, or the empty string if not configured. */
@@ -1560,7 +1851,11 @@ public final class AmigaConfig {
      * 68020. A change takes effect only after a cold restart.
      */
     public CpuModel cpuModel() {
-        if (cd32Machine()) return CpuModel.M68020;
+        if (cd32Machine()) {
+            // A CD32 takes the 68020 or, as with an accelerator, the 68030.
+            CpuModel wanted = autoEnabled() ? autoCd32Cpu() : storedCpuModel();
+            return wanted == CpuModel.M68030 ? CpuModel.M68030 : CpuModel.M68020;
+        }
         if (cdtvMachine()) return CpuModel.M68000E;
         return autoEnabled() ? autoProfile().cpuModel() : storedCpuModel();
     }
@@ -1639,6 +1934,17 @@ public final class AmigaConfig {
     }
 
     /**
+     * Shader of the graphics board's picture (OpenGL renderer only): {@code "same"} (default,
+     * the chain of {@link #shader()}), {@code "none"}, or a preset named like
+     * {@link #shader()}. The board's picture fills the same viewport as the chipset's either
+     * way. Not a machine parameter.
+     */
+    public String rtgShader() {
+        String v = props.getProperty(K_SHADER_RTG, RTG_SHADER_SAME).trim();
+        return v.isEmpty() ? RTG_SHADER_SAME : v;
+    }
+
+    /**
      * Active state slot: the one "Save state" and "Load state" act on (1 = the first,
      * default). Chosen by the tabs of the "Saved state" section of the F12 popup; it is kept
      * here so the next start resumes from the same slot. The value is not a machine
@@ -1713,16 +2019,16 @@ public final class AmigaConfig {
         props.setProperty(String.format(K_DRIVE_RO, index), Boolean.toString(readOnly));
     }
 
-    public void setHdEnabled(int unit, boolean enabled) {
-        props.setProperty(String.format(K_HD_EN, hdUnitName(unit)), Boolean.toString(enabled));
-    }
-
+    /** Puts the image {@code path} on unit {@code unit}; {@code null} or empty empties it. */
     public void setHdDisk(int unit, String path) {
-        props.setProperty(String.format(K_HD_DISK, hdUnitName(unit)), path == null ? "" : path.trim());
+        setHdKind(unit, HdKind.HDF);
+        setHdPath(unit, path);
     }
 
-    public void setHdReadOnly(int unit, boolean readOnly) {
-        props.setProperty(String.format(K_HD_RO, hdUnitName(unit)), Boolean.toString(readOnly));
+    /** Puts the host folder {@code path} on unit {@code unit}; {@code null} or empty empties it. */
+    public void setHostFolder(int unit, String path) {
+        setHdKind(unit, HdKind.FOLDER);
+        setHdPath(unit, path);
     }
 
     public void setLastHdfDirectory(String path) {
@@ -2068,6 +2374,21 @@ public final class AmigaConfig {
         props.setProperty("mister." + key, value == null ? "" : value.trim());
     }
 
+    /** One {@code crt.*} value as written, trimmed; {@code null} when absent or empty. */
+    public String crtValue(String key) {
+        String v = props.getProperty("crt." + key);
+        if (v == null) {
+            return null;
+        }
+        v = v.trim();
+        return v.isEmpty() ? null : v;
+    }
+
+    /** Sets one {@code crt.*} value; {@code null} empties it. */
+    public void setCrtValue(String key, String value) {
+        props.setProperty("crt." + key, value == null ? "" : value.trim());
+    }
+
     // =========================================================================
     // Serial port (docs/serial-nullmodem-plan.md section 7)
     // =========================================================================
@@ -2142,6 +2463,11 @@ public final class AmigaConfig {
     public void setShader(String shader) {
         props.setProperty(K_SHADER,
                 (shader == null || shader.trim().isEmpty()) ? "none" : shader.trim());
+    }
+
+    public void setRtgShader(String shader) {
+        props.setProperty(K_SHADER_RTG,
+                (shader == null || shader.trim().isEmpty()) ? RTG_SHADER_SAME : shader.trim());
     }
 
     // =========================================================================
@@ -2294,19 +2620,36 @@ public final class AmigaConfig {
             line(sb, String.format(K_DRIVE_RO, i), Boolean.toString(driveReadOnly(i)));
         }
 
-        sb.append("\n# Hard disks: .hdf files mounted on master/slave (empty = no disk).\n");
-        sb.append("# Games installed on an .hdf are booted through a Zorro II AutoConfig\n");
-        sb.append("# controller with a boot ROM (filesystem in ROM: OFS/FFS).\n");
-        for (String unit : HD_UNITS) {
-            line(sb, String.format(K_HD_EN, unit), Boolean.toString(getBool(String.format(K_HD_EN, unit), false)));
+        sb.append("\n# Hard disk units 0-3, mounted in order (empty path = unit unused).\n");
+        sb.append("# bootpri: boot priority, -128 = never boots. An image with a partition table\n");
+        sb.append("# boots at the priorities written in it, unless -128.\n");
+        sb.append("# type: hdf = a hard disk image on its own Zorro II controller, booted by its\n");
+        sb.append("# boot ROM; folder = a folder of this computer mounted as an AmigaDOS volume\n");
+        sb.append("# (Expert only: Auto mode mounts no folder), its protection bits and file notes\n");
+        sb.append("# kept in .uaem files next to the files. For folders only: device = AmigaDOS\n");
+        sb.append("# device name (empty = the next DHn), volume = volume name (empty = the\n");
+        sb.append("# folder's name).\n");
+        for (int u = 0; u < HD_SLOTS; u++) {
+            String hp = hdPath(u);
+            line(sb, String.format(K_HD_TYPE, u), hdKind(u).key);
+            line(sb, String.format(K_HD_PATH, u), hp == null ? "" : hp);
+            line(sb, String.format(K_HD_RO, u), Boolean.toString(hdReadOnly(u)));
+            line(sb, String.format(K_HD_DEVICE, u), hostFolderDevice(u));
+            line(sb, String.format(K_HD_VOLUME, u), hostFolderVolume(u));
+            line(sb, String.format(K_HD_BOOTPRI, u), Integer.toString(storedHdBootPriority(u)));
         }
-        for (String unit : HD_UNITS) {
-            String d = props.getProperty(String.format(K_HD_DISK, unit), "").trim();
-            line(sb, String.format(K_HD_DISK, unit), d);
-        }
-        for (String unit : HD_UNITS) {
-            line(sb, String.format(K_HD_RO, unit), Boolean.toString(getBool(String.format(K_HD_RO, unit), false)));
-        }
+        sb.append("\n# CD-ROM drive of a floppy machine (true/false), device CD0:, and the CD image in\n");
+        sb.append("# it (.iso, .cue, or a zip holding one), mounted read-only and named after the disc.\n");
+        sb.append("# Empty = no disc. The disc can be changed while the machine runs.\n");
+        line(sb, K_CDROM_ENABLED, Boolean.toString(storedCdromEnabled()));
+        sb.append("# Video memory of the RTG graphics board in KB (0 = no board, 1024, 2048, 4096).\n");
+        sb.append("# Shares the 8 MB Zorro II space with the Fast RAM.\n");
+        line(sb, K_RTG_VRAM, props.getProperty(K_RTG_VRAM, "0"));
+        sb.append("# Write the board's monitor file DEVS:Monitors/AmiJa, at power-on and at every\n");
+        sb.append("# reset, on the volumes that have Picasso96 and lack it (true/false).\n");
+        line(sb, K_RTG_MONITOR, Boolean.toString(rtgMonitorInstall()));
+        String cdr = cdromImage();
+        line(sb, K_CDROM_IMAGE, cdr == null ? "" : cdr);
 
         sb.append("\n# WHDLoad: .lha/.lzh archive started automatically. It is extracted and packed\n");
         sb.append("# \"on the fly\" into a bootable FFS hard disk, like the WHDLoad support in\n");
@@ -2422,7 +2765,7 @@ public final class AmigaConfig {
         sb.append("# the emulator (cold restart).\n");
         line(sb, K_CHIPSET, storedChipset().name());
 
-        sb.append("\n# Processor: 68000E (default), 68010E or 68020, all event-driven; the\n");
+        sb.append("\n# Processor: 68000E (default), 68010E, 68020 or 68030, all event-driven; the\n");
         sb.append("# clocked 68000 and 68010 are still accepted. Automatic configuration off.\n");
         sb.append("# The change takes effect only after restarting the emulator (cold restart).\n");
         line(sb, K_CPU_MODEL, storedCpuModel().label());
@@ -2458,6 +2801,11 @@ public final class AmigaConfig {
         sb.append("#   video.shader=Mega_Bezel/Presets/MBZ__5__POTATO\n");
         sb.append("# \"none\" = no shader (passthrough). Can be applied on the fly from the F12 popup.\n");
         line(sb, K_SHADER, shader());
+
+        sb.append("\n# Shader of the graphics board's screen (opengl renderer only): \"same\" (default)\n");
+        sb.append("# uses video.shader, \"none\" uses no shader, any other value names a preset like\n");
+        sb.append("# video.shader. The board's screen fills the same area as the chipset's either way.\n");
+        line(sb, K_SHADER_RTG, rtgShader());
 
         sb.append("\n# Active save state slot: 1..5 (default 1). \"Save State\" and \"Load State\"\n");
         sb.append("# in the F12 popup act on this slot, whose files live in\n");
@@ -2563,6 +2911,24 @@ public final class AmigaConfig {
         sb.append("# Show colour, compression and sound in the F12 popup.\n");
         line(sb, K_MISTER_EXPERT, misterRaw(K_MISTER_EXPERT));
 
+        sb.append("\n# ============================ CRT on a second output ==========================\n");
+        sb.append("# Shows the picture on a 15 kHz CRT plugged into a second video output of the PC\n");
+        sb.append("# (Windows), in the Amiga's own modes, installed once from the F12 popup. Never\n");
+        sb.append("# the primary monitor; cannot run together with the MiSTer output. It starts\n");
+        sb.append("# only from the F12 popup, every time.\n");
+        sb.append("# The CRT's monitor, as Windows names its device instance; empty = none chosen.\n");
+        line(sb, K_CRT_DISPLAY, misterRaw(K_CRT_DISPLAY));
+        sb.append("# Super resolution: 1 (native, default), 2 or 4. Each Amiga pixel becomes 1, 2 or\n");
+        sb.append("# 4 pixels of the mode; the signal on the tube is the same. Higher factors are\n");
+        sb.append("# for outputs that refuse a low pixel clock.\n");
+        line(sb, K_CRT_SUPERRES, misterRaw(K_CRT_SUPERRES));
+        sb.append("# Use the interlaced modes for interlaced screens (otherwise one field at a time).\n");
+        line(sb, K_CRT_INTERLACE, misterRaw(K_CRT_INTERLACE));
+        sb.append("# Position of the picture on the tube: horizontal shift in pixels (-64..64)\n");
+        sb.append("# and vertical shift in lines (-20..20).\n");
+        line(sb, K_CRT_HSHIFT, misterRaw(K_CRT_HSHIFT));
+        line(sb, K_CRT_VSHIFT, misterRaw(K_CRT_VSHIFT));
+
         sb.append("\n# ================================ Serial port ================================\n");
         sb.append("# What is plugged into the serial port at boot: off (nothing) or loopback (a\n");
         sb.append("# plug that wires the port back on itself), set here only. A null modem cable\n");
@@ -2639,14 +3005,20 @@ public final class AmigaConfig {
             keys.add(String.format(K_DRIVE_DISK, i));
             keys.add(String.format(K_DRIVE_RO, i));
         }
-        for (String unit : HD_UNITS) {
-            keys.add(String.format(K_HD_EN, unit));
-            keys.add(String.format(K_HD_DISK, unit));
-            keys.add(String.format(K_HD_RO, unit));
+        for (int u = 0; u < HD_SLOTS; u++) {
+            keys.add(String.format(K_HD_TYPE, u));
+            keys.add(String.format(K_HD_PATH, u));
+            keys.add(String.format(K_HD_RO, u));
+            keys.add(String.format(K_HD_DEVICE, u));
+            keys.add(String.format(K_HD_VOLUME, u));
+            keys.add(String.format(K_HD_BOOTPRI, u));
         }
         keys.add(K_WHDLOAD_EN);
         keys.add(K_WHDLOAD_FILE);
         keys.add(K_CD_IMAGE);
+        keys.add(K_CDROM_IMAGE);
+        keys.add(K_CDROM_ENABLED);
+        keys.add(K_RTG_VRAM);
         keys.add(K_CD32_EXTROM);
         keys.add(K_CD32_KEYBOARD);
         keys.add(K_CDTV_EXTROM);
@@ -2673,11 +3045,12 @@ public final class AmigaConfig {
                         : disk);
             }
         }
-        for (int unit = 0; unit < HD_UNITS.length; unit++) {
+        for (int unit = 0; unit < HD_SLOTS; unit++) {
             String disk = hdDisk(unit);
-            if (hdEnabled(unit) && disk != null) files.add(disk);
+            if (disk != null) files.add(disk);
         }
         if (whdloadEnabled() && whdloadFile() != null) files.add(whdloadFile());
+        if (cdromImage() != null) files.add(cdromImage());
         return files;
     }
 

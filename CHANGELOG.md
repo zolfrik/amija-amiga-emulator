@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.10.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.9.0...v0.10.0) - 2026-12-13
+
+### Added
+
+* **68030 processor**, with its data cache.
+* **AmiJa graphics board**: Picasso96 screens up to 1920x1080.
+* **Folders can be mounted as hard disks**.
+* **CD-ROM drive** (.iso, .cue, .zip).
+* AmigaOS 3.5 and 3.9 support.
+* One-click standard machines in Expert mode: A500, A600, A1200, CDTV, CD32.
+* Second fire button on the keyboard joystick.
+* Experimental: output to a 15 kHz CRT on a second video output.
+
+### Changed
+
+* Faster emulation.
+* F12 popup usability improved.
+
+### Fixed
+
+* Interrupt timing of the 68000 and 68010.
+* No game sound on some Linux devices.
+* Minor bug fixes.
+
 ## [0.9.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.8.0...v0.9.0) - 2026-11-26
 
 ### Added
@@ -17,14 +41,14 @@
 ### Fixed
 
 * CD32 disc recognition, CD audio and timing.
-* Minor bugfixing.
+* Minor bug fixes.
 
 ## [0.8.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.7.0...v0.8.0) - 2026-11-18
 
 ### Added
 
 * **CD32**: discs as .cue, .iso or zip, CD audio, the CD32 pad, saved games in NVRAM.
-* **Null modem**: a virtual serial cable between two AmiJa over the network.
+* **Null modem**: a virtual serial cable between two AmiJa instances over the network.
 * Full serial port emulation.
 * Extended ADF images and ADFs of 81-83 cylinders.
 
@@ -36,7 +60,7 @@
 
 * The mouse moves the same distance at every window zoom.
 * Floppy motor timing in a few loaders (Great Courts).
-* Minor bugfixing.
+* Minor bug fixes.
 
 ## [0.7.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.6.0...v0.7.0) - 2026-11-11
 

@@ -177,6 +177,8 @@ final class OpsFlow020 {
             else if (frame == 0xA) { c.r[15] += 32; break; }
             else if (frame == 0xB) { c.r[15] += 92; break; }
             else {
+                // The 68030 drops the trace before taking the format error.
+                if (c.m68030) c.t1 = c.t0 = 0;
                 c.exceptionCpu(14);
                 return;
             }
@@ -459,7 +461,7 @@ final class OpsFlow020 {
             switch (regno) {
                 case 0: c.sfc = v & 7; break;
                 case 1: c.dfc = v & 7; break;
-                case 2: c.cacr = v & 0xF; c.setCaches(); break;
+                case 2: c.cacr = v & (c.m68030 ? 0x3F1F : 0xF); c.setCaches(); break;
                 case 0x800: c.usp = v; break;
                 case 0x801: c.vbr = v; break;
                 case 0x802: c.caar = v; break;
@@ -471,7 +473,7 @@ final class OpsFlow020 {
             switch (regno) {
                 case 0: v = c.sfc; break;
                 case 1: v = c.dfc; break;
-                case 2: v = c.cacr & 3; break;
+                case 2: v = c.cacr & (c.m68030 ? 0x3313 : 3); break;
                 case 0x800: v = c.usp; break;
                 case 0x801: v = c.vbr; break;
                 case 0x802: v = c.caar; break;
@@ -482,6 +484,107 @@ final class OpsFlow020 {
         }
         c.prefetchNext();
         c.advance();
+    }
+
+    /**
+     * The 68030's MMU instructions (PMOVE, PFLUSH, PLOAD, PTEST). Without address translation
+     * PMOVE moves the registers to and from memory, PTEST clears MMUSR, PFLUSH and PLOAD do
+     * nothing. An encoding the MMU rejects is a line F exception, taken after the operand
+     * address has been computed.
+     */
+    static void mmu030(Motorola68020 c, int op) {
+        if (c.s == 0) {
+            c.privilege();
+            return;
+        }
+        final int start = c.pc;
+        final int ext = c.nextWord();
+        final int mode = (op >> 3) & 7;
+        final int reg = op & 7;
+        final int a;
+        switch (mode) {
+            case 0: case 1: a = 0; break;
+            case 3: a = c.r[8 + reg]; c.r[8 + reg] = a + 4; break;
+            case 4: a = c.r[8 + reg] - 4; c.r[8 + reg] = a; break;
+            default: a = c.ea(mode, reg, 4); break;
+        }
+        // (An)+, -(An) and the register modes are not valid operands of any of them.
+        final boolean invalidEa = mode == 0 || mode == 1 || mode == 3 || mode == 4;
+        final boolean fline;
+        switch (ext >>> 13) {
+            case 0: case 2: case 3: fline = pmove030(c, ext, a, invalidEa); break;
+            case 1: fline = pflush030(ext, invalidEa); break;
+            case 4: fline = invalidEa || ((ext & 0x1C00) == 0 && (ext & 0x100) != 0) || setMmusr0(c); break;
+            default: fline = false; break;
+        }
+        if (fline) {
+            c.pc = start;
+            c.po = 0;
+            c.illegal(op);
+            return;
+        }
+        c.finish();
+    }
+
+    private static boolean setMmusr0(Motorola68020 c) {
+        c.mmuSr = 0;
+        return false;
+    }
+
+    private static boolean pmove030(Motorola68020 c, int ext, int a, boolean invalidEa) {
+        final int preg = (ext >> 10) & 31;
+        final boolean toMemory = (ext & 0x200) != 0;
+        final boolean fd = (ext & 0x100) != 0;
+        if (invalidEa || (ext & 0xFF) != 0 || (toMemory && fd)) return true;
+        switch (preg) {
+            case 0x10:
+                if (toMemory) c.writeLong(a, c.mmuTc);
+                else c.mmuTc = c.readLong(a);
+                return false;
+            case 0x12:
+                if (toMemory) {
+                    c.writeLong(a, (int) (c.mmuSrp >>> 32));
+                    c.writeLong(a + 4, (int) c.mmuSrp);
+                } else {
+                    final long hi = c.readLong(a) & 0xFFFFFFFFL;
+                    c.mmuSrp = (hi << 32) | (c.readLong(a + 4) & 0xFFFFFFFFL);
+                }
+                return false;
+            case 0x13:
+                if (toMemory) {
+                    c.writeLong(a, (int) (c.mmuCrp >>> 32));
+                    c.writeLong(a + 4, (int) c.mmuCrp);
+                } else {
+                    final long hi = c.readLong(a) & 0xFFFFFFFFL;
+                    c.mmuCrp = (hi << 32) | (c.readLong(a + 4) & 0xFFFFFFFFL);
+                }
+                return false;
+            case 0x18:
+                if (fd) return true;
+                if (toMemory) c.writeWord(a, c.mmuSr);
+                else c.mmuSr = c.readWord(a);
+                return false;
+            case 0x02:
+                if (toMemory) c.writeLong(a, c.mmuTt0);
+                else c.mmuTt0 = c.readLong(a);
+                return false;
+            case 0x03:
+                if (toMemory) c.writeLong(a, c.mmuTt1);
+                else c.mmuTt1 = c.readLong(a);
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    private static boolean pflush030(int ext, boolean invalidEa) {
+        switch ((ext >> 8) & 31) {
+            case 0x00: case 0x02: return invalidEa || (ext & 0x1E0) != 0; // PLOAD
+            case 0x18: return invalidEa;
+            case 0x10: return false;
+            case 0x04: return (ext & 0x7F) != 0;
+            default: return true;
+        }
     }
 
     /** MOVES: the function codes select nothing on this machine; plain accesses. */

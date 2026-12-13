@@ -148,7 +148,8 @@ final class RemotePlaySection {
         // --- Host rows ---------------------------------------------------------------
         JComboBox<Access> accessCombo = widgets.combo(Access.values());
         accessCombo.setSelectedItem(config.remotePlayInternet() ? Access.INTERNET : Access.LAN);
-        // IPv6 only matters with Internet access, so it sits on the same row and shows with it.
+        // IPv6 only matters with Internet access, so it sits on the same row and shows with it,
+        // in Expert mode only; hidden, its saved value still applies.
         JCheckBox ipv6Check = widgets.check(Messages.t("label.remoteplay.ipv6"),
                 config.remotePlayIpv6());
         JLabel accessLabel = widgets.addRow(panel, 2, "label.remoteplay.access",
@@ -345,7 +346,7 @@ final class RemotePlaySection {
             boolean spectatorsOn = hosting && control.spectatorCode() != null;
 
             widgets.setRowVisible(mode == Mode.HOST || mode == Mode.SERIAL_HOST, accessRows);
-            widgets.setRowVisible((mode == Mode.HOST || mode == Mode.SERIAL_HOST)
+            widgets.setRowVisible(expert && (mode == Mode.HOST || mode == Mode.SERIAL_HOST)
                     && accessCombo.getSelectedItem() == Access.INTERNET, List.of(ipv6Check));
             widgets.setRowVisible(mode == Mode.HOST, hostRows);
             widgets.setRowVisible(mode == Mode.HOST && hosting, hostLiveRows);

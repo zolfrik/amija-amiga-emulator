@@ -32,7 +32,7 @@ import javax.sound.sampled.SourceDataLine;
  * <h2>The trap this class exists to avoid</h2>
  * The samples that arrive have <b>already</b> been through the RC filter and, if on, the LED
  * filter: the host applied them before sending. Putting them through
- * {@code JavaSoundAudioOutput} again would filter them <b>twice</b>, and the result would not be
+ * {@code AudioOutput} again would filter them <b>twice</b>, and the result would not be
  * a little darker, it would be wrong. So they are written <b>straight</b> to a
  * {@code SourceDataLine}, and this class shares not one line with that one.
  *

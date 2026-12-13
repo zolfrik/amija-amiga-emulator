@@ -20,26 +20,33 @@
 
 package io.github.zolfrik.amija.audio;
 
-import javax.sound.sampled.AudioFormat;
-import javax.sound.sampled.AudioSystem;
-import javax.sound.sampled.DataLine;
-import javax.sound.sampled.LineUnavailableException;
-import javax.sound.sampled.SourceDataLine;
-
 import java.util.function.BooleanSupplier;
 import java.util.function.DoubleSupplier;
 
-public final class JavaSoundAudioOutput implements Runnable {
+/**
+ * The machine's audio output: takes the samples Paula writes into the ring, passes them
+ * through the analogue stage of the machine and converts them to S16LE. Who plays them is
+ * not its business: a {@link Player} pulls them with its own clock (the host's sound line),
+ * or an external consumer through {@link #render}.
+ */
+public final class AudioOutput {
+
+    /** Plays the output on the host with its own thread and clock. */
+    public interface Player {
+        void start();
+
+        void stop();
+
+        boolean isRunning();
+    }
+
 
     /** Default output rate; {@link #setOutputRate} changes it for the whole chain. */
     public static final int OUTPUT_RATE = 44_100;
     /** Largest block {@link #render} accepts. */
     public static final int MAX_RENDER_FRAMES = 8192;
     // 512 samples, about 12 ms: the line holds between one and two of them.
-    private static final int CHUNK_FRAMES = 512;
-    private static final int LINE_BUFFER_FRAMES = CHUNK_FRAMES * 2;
-    // Below this the ring is treated as empty (underrun); above it a short read is played.
-    private static final int MIN_READ_FRAMES = CHUNK_FRAMES / 4;
+    static final int CHUNK_FRAMES = 512;
 
     // The cushion of the ring (AudioRingBuffer.targetFrames) starts at its minimum and grows
     // by one step at each underrun that happens while the machine is emulating, at most one
@@ -47,33 +54,31 @@ public final class JavaSoundAudioOutput implements Runnable {
     // longer one instead of a crackle every few seconds. Underruns during a pause, or in the
     // first seconds after the start (JIT warm-up) or after a resume, do not count. What has
     // been learned is kept for the rest of the session, across machine rebuilds.
-    private static final long START_GRACE_NS = 5_000_000_000L;
-    private static final long RESUME_GRACE_NS = 1_000_000_000L;
-    private static final long RAISE_INTERVAL_NS = 2_000_000_000L;
-    private static volatile int learnedTargetFrames = AudioRingBuffer.TARGET_MIN_FRAMES;
+    static final long START_GRACE_NS = 5_000_000_000L;
+    static final long RESUME_GRACE_NS = 1_000_000_000L;
+    static final long RAISE_INTERVAL_NS = 2_000_000_000L;
+    static volatile int learnedTargetFrames = AudioRingBuffer.TARGET_MIN_FRAMES;
 
     // The machine's analogue chain, one per side (see AmigaAudioFilter): a single pole would
     // be darker than the real filter and have the wrong slope above the cut-off.
-    private final AudioRingBuffer ringBuffer;
+    final AudioRingBuffer ringBuffer;
     private volatile int outputRate = OUTPUT_RATE;
     // Read side of the ring: the local line and an external consumer may take turns, so the
     // read, the filters and the scratch buffers are used under this lock.
-    private final Object consumerLock = new Object();
+    final Object consumerLock = new Object();
     private AmigaAudioFilter filterLeft = new AmigaAudioFilter(AmigaAudioFilter.Model.A500, OUTPUT_RATE);
     private AmigaAudioFilter filterRight = new AmigaAudioFilter(AmigaAudioFilter.Model.A500, OUTPUT_RATE);
-    private final float[] tmpL = new float[MAX_RENDER_FRAMES];
-    private final float[] tmpR = new float[MAX_RENDER_FRAMES];
+    final float[] tmpL = new float[MAX_RENDER_FRAMES];
+    final float[] tmpR = new float[MAX_RENDER_FRAMES];
 
-    private volatile boolean running;
     private volatile boolean ledFilterEnabled;
-    private volatile boolean loggingEnabled = Boolean.getBoolean("amiga.audiolog"); // audio diagnostics (one line/sec on stdout); -Damiga.audiolog=true
-    private Thread thread;
-    private SourceDataLine line;
+    volatile boolean loggingEnabled = Boolean.getBoolean("amiga.audiolog"); // audio diagnostics (one line/sec on stdout); -Damiga.audiolog=true
+    private Player player;
 
-    private DoubleSupplier correctionSupplier;
+    DoubleSupplier correctionSupplier;
 
     // True while the machine is emulating (not paused); underruns count only then.
-    private volatile BooleanSupplier activeSupplier = () -> true;
+    volatile BooleanSupplier activeSupplier = () -> true;
 
     /** Tells the output whether the machine is emulating, so pauses are not taken for underruns. */
     public void setActiveSupplier(BooleanSupplier supplier) {
@@ -90,7 +95,23 @@ public final class JavaSoundAudioOutput implements Runnable {
         void onChunk(byte[] pcm, int frames);
     }
 
-    private volatile PcmTap pcmTap;
+    volatile PcmTap pcmTap;
+
+    /**
+     * Sounds of the host added to the local line after the machine's audio (the drive
+     * sounds): they reach the sound card through the same line, so the emulator holds one.
+     */
+    public interface HostMix {
+        /** Adds to {@code frames} interleaved stereo S16LE samples at {@code rate} Hz. */
+        void mixInto(byte[] pcm, int frames, int rate);
+    }
+
+    volatile HostMix hostMix;
+
+    /** Installs (or removes, with {@code null}) the host sounds mixed into the local line. */
+    public void setHostMix(HostMix mix) {
+        this.hostMix = mix;
+    }
 
     /**
      * Another device that plays the audio with its own clock and pulls it through
@@ -114,7 +135,7 @@ public final class JavaSoundAudioOutput implements Runnable {
         this.externalConsumer = consumer;
     }
 
-    private boolean externalActive() {
+    boolean externalActive() {
         ExternalConsumer c = externalConsumer;
         return c != null && c.active();
     }
@@ -135,7 +156,7 @@ public final class JavaSoundAudioOutput implements Runnable {
         if (hz == outputRate) {
             return;
         }
-        boolean wasRunning = running;
+        boolean wasRunning = player != null && player.isRunning();
         stop();
         synchronized (consumerLock) {
             outputRate = hz;
@@ -191,7 +212,7 @@ public final class JavaSoundAudioOutput implements Runnable {
     }
 
     /** Ramps the {@code got} samples read down to zero and pads with silence up to {@code frames}. */
-    private void fadeOut(int got, int frames) {
+    void fadeOut(int got, int frames) {
         float n = got > 0 ? got : 1.0f;
         for (int i = 0; i < got; i++) {
             float ramp = (n - i) / n;
@@ -205,7 +226,7 @@ public final class JavaSoundAudioOutput implements Runnable {
     }
 
     /** Filters {@code frames} samples of the scratch buffers and writes them as S16LE. */
-    private void convert(byte[] pcm, int frames) {
+    void convert(byte[] pcm, int frames) {
         boolean led = ledFilterEnabled;
         AmigaAudioFilter fl = filterLeft;
         AmigaAudioFilter fr = filterRight;
@@ -240,30 +261,23 @@ public final class JavaSoundAudioOutput implements Runnable {
         this.correctionSupplier = supplier;
     }
 
-    public JavaSoundAudioOutput(AudioRingBuffer ringBuffer) {
+    public AudioOutput(AudioRingBuffer ringBuffer) {
         this.ringBuffer = ringBuffer;
     }
 
-    public synchronized void start() {
-        if (running) return;
-        running = true;
-        thread = new Thread(this, "amiga-audio");
-        thread.setDaemon(true);
-        thread.setPriority(Math.max(Thread.NORM_PRIORITY, Thread.MAX_PRIORITY - 1));
-        thread.start();
+    /** Installs the host player that {@link #start()} and {@link #stop()} drive; none by default. */
+    public synchronized void setPlayer(Player player) {
+        this.player = player;
     }
 
+    /** Starts the host player, if one is installed. */
+    public synchronized void start() {
+        if (player != null) player.start();
+    }
+
+    /** Stops the host player, if one is installed. */
     public synchronized void stop() {
-        running = false;
-        if (thread != null) {
-            thread.interrupt();
-            try {
-                thread.join(1000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            thread = null;
-        }
+        if (player != null) player.stop();
     }
 
     /** Selects the output stage of the emulated machine; the filters start from rest. */
@@ -283,143 +297,6 @@ public final class JavaSoundAudioOutput implements Runnable {
 
     public void setLedFilterEnabled(boolean enabled) {
         ledFilterEnabled = enabled;
-    }
-
-    @Override
-    public void run() {
-        int rate = outputRate;
-        AudioFormat format = new AudioFormat(rate, 16, 2, true, false);
-        byte[] pcm = new byte[CHUNK_FRAMES * 4];
-        byte[] silence = new byte[CHUNK_FRAMES * 4];
-
-        try {
-            DataLine.Info info = new DataLine.Info(SourceDataLine.class, format);
-            line = (SourceDataLine) AudioSystem.getLine(info);
-            line.open(format, LINE_BUFFER_FRAMES * 4);
-            line.start();
-
-            ringBuffer.setTargetFrames(learnedTargetFrames);
-
-            // Priming: accumulate an initial cushion before draining the buffer. Kept a little
-            // below the target level of the producer's ASR, so it is always reached.
-            while (running && !externalActive()
-                    && ringBuffer.available() < ringBuffer.targetFrames() * 3L / 4) {
-                Thread.sleep(2);
-            }
-
-            // Diagnostic statistics (reset every second)
-            long statLastNs = System.nanoTime();
-            long statMinFill = Long.MAX_VALUE;
-            long statMaxFill = 0;
-            long statSumFill = 0;
-            int  statChunks = 0;
-            int  statUnderflows = 0;
-            long statOverflowBase = ringBuffer.overflowCount();
-
-            long activeSinceNs = 0;          // 0 = not emulating
-            long graceNs = START_GRACE_NS;
-            long lastRaiseNs = 0;
-
-            while (running) {
-                // Read only when the line has room for a whole chunk: it then still holds
-                // about one, and the ring has had that long to refill since the last read.
-                while (running && line.available() < pcm.length) {
-                    Thread.sleep(1);
-                }
-                if (externalActive()) {
-                    // Another device is the clock: the line keeps running on silence, ready
-                    // to take over again, and the ring is left to that device.
-                    activeSinceNs = 0;
-                    graceNs = RESUME_GRACE_NS;
-                    line.write(silence, 0, silence.length);
-                    continue;
-                }
-                if (activeSupplier.getAsBoolean()) {
-                    if (activeSinceNs == 0) activeSinceNs = System.nanoTime();
-                } else if (activeSinceNs != 0) {
-                    activeSinceNs = 0;
-                    graceNs = RESUME_GRACE_NS;
-                }
-                int frames;
-                synchronized (consumerLock) {
-                    // A ring this full means the consumer was held up (the sound device
-                    // starting, a stall of the host): everything beyond the cushion is pure
-                    // latency, and draining it through the ASR would take seconds at a
-                    // lowered pitch.
-                    int target = ringBuffer.targetFrames();
-                    if (ringBuffer.available() > target * 4L) {
-                        ringBuffer.discardDownTo(target * 3L / 4);
-                    }
-                    long fillBefore = ringBuffer.available();
-                    if (fillBefore < statMinFill) statMinFill = fillBefore;
-                    if (fillBefore > statMaxFill) statMaxFill = fillBefore;
-                    statSumFill += fillBefore;
-                    statChunks++;
-
-                    int got = ringBuffer.read(tmpL, tmpR, CHUNK_FRAMES);
-                    // A short read is played as it is: the line still holds about a chunk,
-                    // so a brief dip of the ring costs nothing audible. Only a nearly empty
-                    // ring is an underrun.
-                    frames = got;
-                    if (got < MIN_READ_FRAMES) {
-                        statUnderflows++;
-                        long nowNs = System.nanoTime();
-                        if (activeSinceNs != 0 && nowNs - activeSinceNs > graceNs
-                                && nowNs - lastRaiseNs > RAISE_INTERVAL_NS && ringBuffer.raiseTarget()) {
-                            lastRaiseNs = nowNs;
-                            learnedTargetFrames = ringBuffer.targetFrames();
-                            System.out.printf("[AUDIO] Underrun: audio cushion lengthened to %d ms%n",
-                                    ringBuffer.targetFrames() * 1000 / rate);
-                        }
-                        // Underrun: instead of a hard cut or a DC hold (click), fade the
-                        // available samples to zero and fill the rest with silence.
-                        fadeOut(got, CHUNK_FRAMES);
-                        frames = CHUNK_FRAMES;
-                    }
-                    convert(pcm, frames);
-                }
-
-                // Remote play (docs/remote-play-plan.md section 4.2): the chunk is already
-                // converted and filtered, so the guest hears EXACTLY what the host hears. That
-                // is why the tee is here and not elsewhere. It costs a comparison with null when
-                // the feature is off, and is outside the emulation thread anyway.
-                PcmTap tap = pcmTap;
-                if (tap != null) {
-                    tap.onChunk(pcm, frames);
-                }
-
-                line.write(pcm, 0, frames * 4);
-
-                long now = System.nanoTime();
-                if (loggingEnabled && now - statLastNs >= 1_000_000_000L) {
-                    long overflows = ringBuffer.overflowCount() - statOverflowBase;
-                    long avgFill = statChunks > 0 ? statSumFill / statChunks : 0;
-                    double corr = correctionSupplier != null ? correctionSupplier.getAsDouble() : 0.0;
-                    System.out.printf(
-                        "[AUDIO] fill avg=%d min=%d max=%d (cap=%d) underrun=%d/s overflow=%d/s asr=%+.0fHz%n",
-                        avgFill, statMinFill == Long.MAX_VALUE ? 0 : statMinFill, statMaxFill,
-                        ringBuffer.capacity(), statUnderflows, overflows, corr);
-                    statLastNs = now;
-                    statMinFill = Long.MAX_VALUE;
-                    statMaxFill = 0;
-                    statSumFill = 0;
-                    statChunks = 0;
-                    statUnderflows = 0;
-                    statOverflowBase = ringBuffer.overflowCount();
-                }
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            running = false;
-        } catch (LineUnavailableException | IllegalArgumentException e) {
-            running = false;
-        } finally {
-            if (line != null) {
-                line.flush();
-                line.close();
-                line = null;
-            }
-        }
     }
 
     private static float clamp(float v) {

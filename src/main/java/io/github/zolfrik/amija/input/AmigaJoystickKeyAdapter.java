@@ -49,7 +49,7 @@ public class AmigaJoystickKeyAdapter extends KeyAdapter {
         volatile GamePortControls port;
         volatile JoystickKeyMap keyMap;
         boolean up, down, left, right, fire;
-        /** CD32 buttons held: bit n = GamePort.CD32 button n, bit 7 = blue. */
+        /** Buttons held: bit n = GamePort.CD32 button n, bit 7 = blue (the second button). */
         int cd32;
     }
 
@@ -159,7 +159,7 @@ public class AmigaJoystickKeyAdapter extends KeyAdapter {
             JoystickAction action = s.keyMap.actionFor(e, p.isCd32Pad());
             if (action == null) continue;
             handled = true;
-            if (action.isCd32()) {
+            if (action == JoystickAction.BLUE || action.isCd32()) {
                 int b = action.cd32Button();
                 int bit = 1 << (b == JoystickAction.CD32_BUTTON2 ? CD32_BLUE_BIT : b);
                 s.cd32 = pressed ? s.cd32 | bit : s.cd32 & ~bit;

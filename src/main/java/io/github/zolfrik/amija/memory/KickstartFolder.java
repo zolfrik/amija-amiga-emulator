@@ -46,7 +46,7 @@ import java.util.stream.Stream;
  *
  * <p>Choice among candidates of one role: a ROM whose normalised image has the CRC32 of the
  * known good dump comes first, then the other images carrying the right revision; ties go to
- * the path order. Images with a wrong checksum are skipped, and so are the ROMs of other
+ * the path order, except that a newer revision of the role wins over an older one. Images with a wrong checksum are skipped, and so are the ROMs of other
  * machines that share a revision (the A3000's 1.3, the A3000 and A4000 3.1 40.68), which are
  * recognised by their CRC32.
  */
@@ -56,6 +56,8 @@ public final class KickstartFolder {
     public enum Role {
         /** Kickstart 1.3 (34.5): floppy games. */
         KS13(0xc4f0f55fL),
+        /** Kickstart 2.05 of the A600 (37.350; 37.299 and 37.300 are accepted too). */
+        KS205(0x43b0df7bL),
         /** Kickstart 3.1 for the A500/A600/A2000 (40.63): hard disk and WHDLoad. */
         KS31(0xfc24ae0dL),
         /** Kickstart 3.1 for the A1200 (40.68): AGA software. */
@@ -147,8 +149,12 @@ public final class KickstartFolder {
             Found f = new Found(p, img.crc32() == role.knownCrc,
                     img.romVersion() + "." + img.romRevision());
             Found current = best.get(role);
-            // Files are visited in path order: a later one wins only by being the known dump.
-            if (current == null || (f.known() && !current.known())) best.put(role, f);
+            // Files are visited in path order: a later one wins only by being the known dump,
+            // or, when neither is, by a newer revision.
+            if (current == null || (f.known() && !current.known())
+                    || (!f.known() && !current.known() && img.romRevision() > revisionOf(current))) {
+                best.put(role, f);
+            }
         }
         return new Result(fingerprint, best);
     }
@@ -161,10 +167,21 @@ public final class KickstartFolder {
         if (OTHER_MACHINES.contains(img.crc32())) return null;
         int v = img.romVersion(), r = img.romRevision();
         if (v == 34 && r == 5) return Role.KS13;
+        if (v == 37 && (r == 299 || r == 300 || r == 350)) return Role.KS205;
         if (v == 40 && r == 63) return Role.KS31;
         if (v == 40 && r == 68) return Role.KS31_A1200;
         if (img.isCd32Kickstart()) return Role.CD32;
         return null;
+    }
+
+    /** The revision of a chosen ROM, from its "version.revision" text. */
+    private static int revisionOf(Found f) {
+        String rev = f.revision();
+        try {
+            return Integer.parseInt(rev.substring(rev.indexOf('.') + 1));
+        } catch (RuntimeException e) {
+            return 0;
+        }
     }
 
     /** The {@code .rom} files of the folder and its subfolders, in path order. */

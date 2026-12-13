@@ -20,6 +20,9 @@
 
 package io.github.zolfrik.amija.net.mister;
 
+import io.github.zolfrik.amija.display.crt.AmigaRaster;
+import io.github.zolfrik.amija.display.crt.CrtModeline;
+
 /**
  * A video mode for the MiSTer, in modeline terms.
  *
@@ -28,29 +31,23 @@ package io.github.zolfrik.amija.net.mister;
  * (each blit carries one field of {@code vActive / 2} lines), 2 for a progressive
  * framebuffer shown on an interlaced modeline.
  *
- * <p>The Amiga presets are built from the emulated raster itself (see {@link #amiga}): the
- * hires pixel clock, one modeline line per emulated line, and both syncs placed where Agnus
- * places them, so the picture sits on the screen where a real machine would put it.
+ * <p>The Amiga presets are the emulated raster itself, {@link AmigaRaster}, written in the
+ * MiSTer's terms: interlaced figures count whole frames.
  */
 public record GroovyModeline(double pclockMHz, int hActive, int hBegin, int hEnd, int hTotal,
         int vActive, int vBegin, int vEnd, int vTotal, int interlace) {
 
-    public static final double PAL_PCLOCK_MHZ = 14.187580;
-    public static final double NTSC_PCLOCK_MHZ = 14.318180;
+    public static final double PAL_PCLOCK_MHZ = AmigaRaster.PAL_PIXEL_CLOCK_HZ / 1e6;
+    public static final double NTSC_PCLOCK_MHZ = AmigaRaster.NTSC_PIXEL_CLOCK_HZ / 1e6;
 
     /** Visible width sent to the MiSTer, in hires pixels. */
-    public static final int AMIGA_WIDTH = 720;
-    /**
-     * First raw raster column sent. The raw line starts at horizontal sync (colour clock 18)
-     * with four pixels per colour clock, so this is colour clock 49.
-     */
-    public static final int AMIGA_FIRST_COLUMN = 124;
-    /** Horizontal sync lasts from colour clock 18 to 35: 17 colour clocks. */
-    public static final int AMIGA_HSYNC_PIXELS = 17 * 4;
+    public static final int AMIGA_WIDTH = AmigaRaster.WIDTH;
+    /** First raw raster column sent. */
+    public static final int AMIGA_FIRST_COLUMN = AmigaRaster.FIRST_COLUMN;
     /** First raster line after vertical blanking: PAL. */
-    public static final int AMIGA_FIRST_ROW_PAL = 26;
+    public static final int AMIGA_FIRST_ROW_PAL = AmigaRaster.FIRST_ROW_PAL;
     /** First raster line after vertical blanking: NTSC. */
-    public static final int AMIGA_FIRST_ROW_NTSC = 21;
+    public static final int AMIGA_FIRST_ROW_NTSC = AmigaRaster.FIRST_ROW_NTSC;
 
     /**
      * User adjustment of the picture on the tube.
@@ -103,57 +100,34 @@ public record GroovyModeline(double pclockMHz, int hActive, int hBegin, int hEnd
         }
     }
 
-    /**
-     * The modeline that reproduces the Amiga raster.
-     *
-     * <p>Horizontally: a PAL line is 227 colour clocks, 908 hires pixels; an NTSC line
-     * alternates 227 and 228, so its modeline line is the average, 910. The window starts at
-     * raw column {@link #AMIGA_FIRST_COLUMN}, and sync starts where the next raw line starts.
-     *
-     * <p>Vertically: the window starts at the first line after vertical blanking and runs to
-     * the last line of the frame; vertical sync covers lines 3-5 (PAL) or 3-6 (NTSC) of the
-     * next frame. Interlaced, every vertical figure doubles and the frame gains the half line.
-     */
+    /** The modeline that reproduces the Amiga raster, {@link AmigaRaster#timing}. */
     public static GroovyModeline amiga(boolean ntsc, boolean interlaced) {
         return amiga(ntsc, interlaced, Geometry.NEUTRAL);
     }
 
     /**
-     * {@link #amiga(boolean, boolean)} adjusted by the user.
-     *
-     * <p>Shifting moves the syncs, not the window: the same raster is sent, and it lands
-     * elsewhere on the tube. Where the adjustment leaves less room than the window needs,
-     * the window loses its right columns or bottom lines, which lie outside the tube anyway.
+     * {@link #amiga(boolean, boolean)} adjusted by the user: the syncs move, the window does
+     * not ({@link AmigaRaster#timing(boolean, boolean, int, int)}).
      */
     public static GroovyModeline amiga(boolean ntsc, boolean interlaced, Geometry g) {
-        int hTotal = ntsc ? 910 : 908;
-        double pclock = ntsc ? NTSC_PCLOCK_MHZ : PAL_PCLOCK_MHZ;
-        int hSync = AMIGA_HSYNC_PIXELS;
-        // Pixels from the start of hsync to the first pixel of the window.
-        int startPx = Math.max(AMIGA_FIRST_COLUMN + g.hShift(), hSync + 8);
-        int hBegin = hTotal - startPx;
-        int hActive = Math.min(AMIGA_WIDTH, hBegin);
+        return of(AmigaRaster.timing(ntsc, interlaced, g.hShift(), g.vShift()));
+    }
 
-        int vTotal = ntsc ? 262 : 312;
-        int firstRow = ntsc ? AMIGA_FIRST_ROW_NTSC : AMIGA_FIRST_ROW_PAL;
-        int vsyncStart = 3;
-        int vsyncEnd = ntsc ? 6 : 5;
-        // Upwards the picture can move only until vertical sync reaches the end of the frame.
-        int vBegin = Math.min(vTotal + vsyncStart - firstRow - g.vShift(),
-                vTotal - (vsyncEnd - vsyncStart) - 1);
-        int vEnd = vBegin + vsyncEnd - vsyncStart;
-        int vActive = Math.min(vTotal - firstRow, vBegin);
-        if (interlaced) {
-            return new GroovyModeline(pclock, hActive, hBegin, hBegin + hSync, hTotal,
-                    vActive * 2, vBegin * 2, vEnd * 2, vTotal * 2 + 1, 1);
+    /** A CRT timing in the MiSTer's terms: an interlaced one counts whole frames. */
+    public static GroovyModeline of(CrtModeline m) {
+        double pclock = m.pixelClockHz() / 1e6;
+        if (m.interlaced()) {
+            return new GroovyModeline(pclock, m.hActive(), m.hSyncStart(), m.hSyncEnd(),
+                    m.hTotal(), m.vActive() * 2, m.vSyncStart() * 2, m.vSyncEnd() * 2,
+                    m.frameLines(), 1);
         }
-        return new GroovyModeline(pclock, hActive, hBegin, hBegin + hSync, hTotal,
-                vActive, vBegin, vEnd, vTotal, 0);
+        return new GroovyModeline(pclock, m.hActive(), m.hSyncStart(), m.hSyncEnd(),
+                m.hTotal(), m.vActive(), m.vSyncStart(), m.vSyncEnd(), m.vTotal(), 0);
     }
 
     /** First raw raster row of the window for this standard. */
     public static int amigaFirstRow(boolean ntsc) {
-        return ntsc ? AMIGA_FIRST_ROW_NTSC : AMIGA_FIRST_ROW_PAL;
+        return AmigaRaster.firstRow(ntsc);
     }
 
     public boolean interlaced() {

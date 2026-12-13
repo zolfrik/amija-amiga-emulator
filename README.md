@@ -12,19 +12,22 @@
 
 **Features**
 
-- OCS, ECS and AGA chipsets, PAL and NTSC - AGA on an emulated A1200 board
+- OCS, ECS and AGA chipsets, PAL and NTSC
 - CD32: discs as .cue, .iso or zip, CD audio, the CD32 pad
-- CDTV: its discs, front panel, battery-backed memory and optional keyboard
-- 68000, 68010 and 68020 processors
-- automatic mode: the machine is configured from the media you load, with the right Kickstart picked from your ROM folder
-- floppy drives DF0-DF3, ADF (standard and extended) and IPF images, multi-disk sets in a .zip
-- hard disk images (.hdf, Zorro II AutoConfig) and WHDLoad .lha auto-run
+- CDTV: discs, front panel, battery-backed memory and optional keyboard
+- 68000, 68010, 68020 and 68030 processors
+- automatic mode: the machine is configured from the loaded media
+- floppy drives DF0-DF3, ADF and IPF images
+- up to four hard disks, images (.hdf) or mounted folders, and WHDLoad .lha auto-run
+- CD-ROM drive: AmigaOS 3.5 and 3.9 support
+- AmiJa graphics board for Picasso96 screens up to 1920x1080
 - five save-state slots and rewind
 - audio, real joysticks, mouse and full keyboard mapping, with low input and audio latency
 - software renderer or OpenGL backend with RetroArch shaders (.glslp, .slangp)
 - remote play: a second player joins over the network without a Kickstart or a copy of the game, and spectators can watch
-- null modem cable between two AmiJa over the network, for two-computer games
+- null modem cable between two AmiJa instances over the network
 - integration with the Groovy MiSTer project
+- output to a 15 kHz CRT on a second video output (experimental)
 - command line for frontends: media files and any setting as `key=value`
 
 See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.

@@ -27,16 +27,18 @@ CONTENTS
         3.5   Hard disks (expert mode)
         3.6   WHDLoad (expert mode)
         3.7   CD32 and CDTV (expert mode)
-        3.8   Saved state
-        3.9   Rewind
-        3.10   Game ports
-        3.11  Remote play
-        3.12  MiSTer (Groovy)
-        3.13  Audio / Video
-        3.14  GUI
-        3.15  Optional files
-        3.16  Sub-dialogs
-        3.17  Button bar
+        3.8   CD-ROM drive (expert mode)
+        3.9   Game ports
+        3.10  Audio / Video
+        3.11  Saved state
+        3.12  Rewind
+        3.13  Remote play
+        3.14  MiSTer (Groovy)
+        3.15  CRT (direct) - experimental
+        3.16  GUI
+        3.17  Optional files
+        3.18  Sub-dialogs
+        3.19  Button bar
     4.  Properties available only in amiga.properties
         4.1   File browser folders
         4.2   Automatic-mode profiles
@@ -61,16 +63,19 @@ CONTENTS
     *  OCS, ECS and AGA chipsets (AGA on an emulated A1200), PAL and NTSC
     *  CD32: discs as .cue, .iso or zip, CD audio, the CD32 pad
     *  CDTV: its discs, front panel, battery-backed memory and keyboard
-    *  68000, 68010 and 68020 processors
+    *  68000, 68010, 68020 and 68030 processors
     *  Chip, Slow and Fast RAM; up to four floppy drives
     *  ADF (standard and extended), IPF and ZIP disk images
-    *  Hard disk images (.hdf) on a Zorro II AutoConfig controller
+    *  Up to four hard disks: images (.hdf) or folders of this computer
+    *  CD-ROM drive; AmigaOS 3.5 and 3.9 install from their CD
+    *  AmiJa graphics board for Picasso96 screens up to 1920x1080
     *  WHDLoad archives (.lha, .lzh) started directly
     *  Software or OpenGL rendering with RetroArch shaders (.glslp, .slangp)
     *  Five save-state slots, rewind, screenshots, real joysticks, drive sounds
     *  Remote play for a second player and spectators
     *  Null modem cable between two AmiJa over the network
     *  Output to a real 15 kHz CRT through a MiSTer FPGA (Groovy core)
+    *  Output to a 15 kHz CRT on a second video output (experimental)
     *  Automatic mode: the machine is configured from the loaded media
 
   The configuration is stored in amiga.properties and can be edited by hand
@@ -108,12 +113,13 @@ CONTENTS
     blurs/               blur passes used by some presets
     screenshots/         screenshots (PNG)
     savestate/           Slot1/ ... Slot5/, each with state.a5s and state.png
+    crt/                 EDID and modelines written by Export (3.15)
     nvram/               cd32.nvr, the CD32's saved games and settings;
                          cdtv.nvr, the CDTV's battery-backed memory
     whdload-saves/       persistent WHDLoad saves (WHDSaves: volume)
     floppysounds/        drive sound samples; replaceable, empty to silence
     whdload/             WHDLoad system files and .RTB tables; shipped empty,
-                         filled by the download assistant (3.15)
+                         filled by the download assistant (3.17)
 
   ---------------------------------------------------------------------------
   2.2   KEYBOARD AND MOUSE
@@ -124,6 +130,8 @@ CONTENTS
     Page Up / Page Down     left / right Amiga Alt
     Home                    Amiga HELP
     Ctrl + Amiga + Amiga    hard reset (on release)
+    Ctrl + Shift + V        type the text of the PC's clipboard on the Amiga
+                            keyboard (as the Paste Text button, 3.19)
 
     Left mouse button       capture the mouse
     Middle mouse button     release the mouse (also released on focus loss)
@@ -133,7 +141,9 @@ CONTENTS
                             On a machine with floppy drives the window is
                             split into four quadrants: top-left DF0, top-right
                             DF1, bottom-left DF2, bottom-right DF3; only floppy
-                            images are taken. On a CD32 or CDTV the window
+                            images are taken, and a CD image when the machine
+                            has the CD-ROM drive (3.8), without a restart. On a
+                            CD32 or CDTV the window
                             shows one CD drive and takes only a disc made for
                             that machine (an audio CD fits both); any other
                             disc is refused. A disc taken restarts the machine
@@ -154,29 +164,33 @@ CONTENTS
   F12 pauses emulation, releases the mouse and opens the configuration popup.
   Sections, in order:
 
+    Optional files (3.17)                      hidden once all is installed
     System (3.2)
     Drives (3.3)                               automatic mode
     Floppy drives, Hard disks, WHDLoad         expert mode (3.4 - 3.6)
     CD32 / CDTV (3.7)                          expert mode, CD32 Kickstart
                                                or CDTV extended ROM
-    Saved state (3.8)
-    Rewind (3.9)
-    Game ports (3.10)
-    Remote play (3.11)
-    MiSTer (Groovy) (3.12)
-    Audio / Video (3.13)
-    GUI (3.14)
-    Optional files (3.15)                      hidden once all is installed
+    CD-ROM (3.8)                               expert mode
+    Game ports (3.9)
+    Audio / Video (3.10)
+    Saved state (3.11)
+    Rewind (3.12)
+    Remote play (3.13)
+    MiSTer (Groovy) (3.14)
+    CRT (direct) (3.15)                        Windows and Linux
+    GUI (3.16)
 
-  Saved state, Rewind, Game ports, Remote play, MiSTer (Groovy), Audio /
-  Video and GUI are collapsible and closed by default; the open ones are
-  remembered in ui.popup.expanded.
+  From Game ports down the sections are collapsible and closed by default;
+  the open ones are remembered in ui.popup.expanded. Rows that do not apply
+  to the current choices are hidden.
 
-  When joining or watching a remote session, System, the drive sections,
-  Saved state, Rewind and MiSTer (Groovy) are hidden.
+  When joining or watching a remote session, System, the media sections,
+  Saved state, Rewind and the MiSTer and CRT outputs are hidden.
 
-  On a CD32 or CDTV the processor, chipset, the three RAM rows, the floppy
-  drives, hard disks and WHDLoad are hidden: the machine is fixed (3.7).
+  On a CD32 or CDTV the chipset, the Chip and Slow RAM, the graphics board,
+  the floppy drives, hard disks, WHDLoad and the CD-ROM drive are hidden: the
+  machine is fixed (3.7). A CD32 keeps the Fast RAM and the choice between the
+  68020 and the 68030.
 
   ---------------------------------------------------------------------------
   3.1   CONVENTIONS
@@ -216,7 +230,7 @@ CONTENTS
                          CDTV disc (one holding CDTV.TM) is loaded
 
      The AGA profile is used when the WHDLoad slave requires AGA, a file
-     name contains the word "AGA" or "CD32" (e.g. "(AGA)", "_AGA.lha"), or a
+     name says "AGA" or "CD32" (e.g. "(AGA)", "_AGA.lha", "DoomAGA"), or a
      hard disk image is 1 GB or larger (a whole installed system, such as
      AmigaVision or Amiga Game Selector). A WHDLoad slave that requires a
      68020 gets one in any profile. A file name containing "NTSC" or "(USA)"
@@ -232,6 +246,12 @@ CONTENTS
      Note: ticking the box writes auto.enabled=false.
      Values: true / false (default true)                        Applies: BOOT
 
+  A500 / A600 / A1200 / CDTV / CD32
+     Expert mode. Each button sets the whole section to that standard machine:
+     processor, chipset, memory (the A500 with its 512 KB expansion, no Fast
+     RAM) and PAL. With a Kickstart folder set, its ROMs are chosen too.
+     Floppy drives and disks do not change.
+
   Kickstart folder                                        auto.kickstart.dir
      Folder holding your Kickstart ROMs, subfolders included; automatic mode
      only. Every ROM is recognised by its contents, not by its name, and one
@@ -243,6 +263,7 @@ CONTENTS
        CD32                CD32 Kickstart and extended ROM (40.60)
        CDTV                Kickstart 1.3 and the CDTV extended ROM (1.0
                            preferred)
+       A600 button         Kickstart 2.05 (37.350)
 
      Known good dumps are preferred; overdumps and Cloanto-encrypted copies
      count as the dump. Damaged ROMs and those of other models (A3000,
@@ -259,7 +280,7 @@ CONTENTS
      appended data and duplicated halves are normalised; extended ROMs and
      ReKick images are rejected with an explanation. The CD32 Kickstart
      (40.60) makes the machine a CD32 (3.7).
-     Values: absolute path                                      Applies: BOOT
+     Values: absolute path                                   Applies: RESTART
 
   CD32 extended ROM                                         cd32.extrom.path
      Shown under the Kickstart when it is the CD32's: the second half of the
@@ -275,8 +296,10 @@ CONTENTS
   Processor                                                        cpu.model
      68000; 68010 (vector base register, loop mode, MOVEC/MOVES/RTD;
      MOVE from SR is privileged, which stops a few 68000 games); 68020
-     (32-bit, the A1200 processor, much faster).
-     Values: 68000E / 68010E / 68020 (68000 and 68010 also accepted)
+     (32-bit, the A1200 processor, much faster); 68030 (twice the clock of
+     the 68020, instruction and data caches; 24-bit addresses, no MMU). On a
+     CD32 only the last two apply.
+     Values: 68000E / 68010E / 68020 / 68030 (68000 and 68010 also accepted)
                                                              Applies: RESTART
 
   Chipset                                                            chipset
@@ -287,15 +310,35 @@ CONTENTS
      Values: OCS / ECS / AGA                                 Applies: RESTART
 
   Chip RAM                                                        chipram.kb
-     Values: 256 / 512 / 1024 / 2048 (KB)                       Applies: BOOT
+     Values: 256 / 512 / 1024 / 2048 (KB)                    Applies: RESTART
 
   Slow RAM                                                        slowram.kb
      Trapdoor expansion at $C00000. Not available on the A1200 (AGA).
-     Values: 0 / 512 / 1024 / 1536 / 1792 (KB)                  Applies: BOOT
+     Values: 0 / 512 / 1024 / 1536 / 1792 (KB)               Applies: RESTART
 
   Fast RAM                                                        fastram.kb
-     Zorro II AutoConfig memory, no chip-bus contention.
-     Values: 0 / 512 / 1024 / 2048 / 4096 / 8192 (KB)           Applies: BOOT
+     Zorro II AutoConfig memory, no chip-bus contention. Also for the CD32
+     discs made for an expanded CD32; a stock one has none.
+     Values: 0 / 512 / 1024 / 2048 / 4096 / 8192 (KB)        Applies: RESTART
+
+  AmiJa graphics board                                           rtg.vram.kb
+     A Zorro II graphics board with this much video memory, for Picasso96
+     screens up to 1920x1080 in 8 to 32 bits, for example a Workbench at
+     1024x768. The video memory and the Fast RAM share 8 MB of expansion
+     space: the lists offer only what fits together.
+     Picasso96 2.x must be installed on the Amiga (Aminet, or the OS 3.9 CD);
+     when its installer asks for a board, choose any. The driver is in the
+     board. The modes appear in Prefs/ScreenMode; Picasso96Mode is not needed
+     and finds none.
+     Values: 0 (no board) / 1024 / 2048 / 4096 (KB)          Applies: RESTART
+
+  Install monitor                                        rtg.monitor.install
+     At power-on and at every reset, writes the board's monitor file,
+     DEVS:Monitors/AmiJa, on every folder and OFS/FFS image that has
+     Picasso96 and lacks that file. An existing file is never touched. On
+     other filesystems (PFS3, SFS) copy the monitor left by the Picasso96
+     installer by hand, with the tool type BOARDTYPE=AmiJa.
+     Values: true / false (default true)                        Applies: BOOT
 
   Video mode                                                      video.mode
      PAL (50 Hz, 312 lines) or NTSC (60 Hz, 262 lines).
@@ -309,12 +352,11 @@ CONTENTS
 
     DF0: - DF3:           floppy images (.adf, .ipf, .zip), in order added;
                           DF0 boots
-    Hard drive master     first .hdf
-    Hard drive slave      second .hdf
+    Hard disk 1 - 4       hard disk images (.hdf), in order added
     WHDLoad               .lha or .lzh archive
     CD32 or CDTV disc     .cue, .iso, or a zip holding one
 
-  Limits: four floppies, two hard disks, one WHDLoad archive; a hard disk and
+  Limits: four floppies, four hard disks, one WHDLoad archive; a hard disk and
   a WHDLoad archive cannot be combined. A disc goes alone: it makes the
   machine a CDTV if it holds the file CDTV.TM, a CD32 otherwise, with that
   machine's ROMs from the Kickstart folder, and is refused with a message
@@ -323,8 +365,8 @@ CONTENTS
   hardware the running machine does not have and are mounted at the next
   start.
 
-  The rows write the same keys as expert mode (drive.dfN.disk,
-  hd.master.disk, whdload.file, cd.image, ...).
+  The rows write the same keys as expert mode (drive.dfN.disk, hd.N.path,
+  whdload.file, cd.image, ...).
   Applies: LIVE for floppies in existing drives, RESTART for a disc,
   BOOT otherwise
 
@@ -359,22 +401,51 @@ CONTENTS
   3.5   HARD DISKS (EXPERT MODE)
   ---------------------------------------------------------------------------
 
-  Master and slave units on a Zorro II AutoConfig controller. Partitions use
-  the Kickstart's OFS/FFS, or the filesystem stored on the disk itself (e.g.
-  PFS3), which the controller loads at boot. Images of any size are
-  accepted; partitions beyond 4 GB are reached with the 64-bit commands
+  Four units. Each holds either a hard disk image or a folder of this
+  computer, in any combination. They are mounted in order as DH0:, DH1: and
+  so on; an image takes one number per partition. Hard disks need Kickstart
+  2.0 or later, folders included. N below is 0 - 3, units 1 - 4.
+
+  Kind                                                             hd.N.type
+     Hard disk image (.hdf) or folder.
+     Values: hdf / folder                                       Applies: BOOT
+
+  Path                                                             hd.N.path
+     Values: absolute path or empty (unit not used)             Applies: BOOT
+
+  Padlock                                                      hd.N.readonly
+     Units are writable by default. A read-only image is never written: what
+     the Amiga writes lasts until the machine is switched off. On a read-only
+     folder the Amiga cannot write.
+     Values: true / false                                       Applies: BOOT
+
+  Boot                                                          hd.N.bootpri
+     Ticked: the Amiga may boot from the unit; a bootable floppy in DF0 still
+     comes first. A folder, or an image without a partition table, boots at
+     priority 0; an image with a partition table (RDB) at the priorities
+     written in it. Unticked (-128): mounted, never booted.
+     Values: -128 - 127 (default 0)                             Applies: BOOT
+
+  New
+     Creates an empty image and puts it in the unit: size (10 - 4000 MB; the
+     file takes on this computer only the room the Amiga fills), preparation
+     (partitioned and formatted, one formatted volume, or empty), filesystem
+     (FFS, FFS international, or OFS for Kickstart 1.3) and volume names.
+
+  Images use the Kickstart's OFS/FFS, or the filesystem stored on the disk
+  itself (e.g. PFS3), which the controller loads at boot. Images of any size
+  are accepted; partitions beyond 4 GB are reached with the 64-bit commands
   (TD64, NSD) that such filesystems use.
 
-  Master / Slave                         hd.master.enabled / hd.slave.enabled
-     Values: true / false                                       Applies: BOOT
+  A folder is an AmigaDOS volume named after it: the Amiga and this computer
+  work on the same files. Protection bits and file notes are kept in small
+  .uaem files next to the files: leave them there. Folders exist in expert
+  mode only; saved states do not contain their files, and rewind is not
+  available while a writable one is mounted. Two more keys, for folders
+  only and not in the popup:
 
-  Image path                                   hd.master.disk / hd.slave.disk
-     Values: absolute path to .hdf or empty                     Applies: BOOT
-
-  Padlock                              hd.master.readonly / hd.slave.readonly
-     Hard disks are writable by default. A read-only image is never written:
-     what the Amiga writes lasts until the machine is switched off.
-     Values: true / false                                       Applies: BOOT
+    hd.N.device     AmigaDOS device name (empty = the next DHn)
+    hd.N.volume     volume name (empty = the folder's name)
 
   ---------------------------------------------------------------------------
   3.6   WHDLOAD (EXPERT MODE)
@@ -382,7 +453,7 @@ CONTENTS
 
   Auto-run WHDLoad archive                   whdload.enabled / whdload.file
      The archive is extracted into a bootable FFS hard disk together with the
-     WHDLoad system files and started. Requires the WHDLoad files (3.15).
+     WHDLoad system files and started. Requires the WHDLoad files (3.17).
      Saved games are kept in whdload-saves/. WHDLoad options are set in
      whdload.prefs.* (4.7). Most titles need 1 MB or more of Chip RAM and
      some Fast RAM.
@@ -395,8 +466,9 @@ CONTENTS
   CD32
 
   The machine is a CD32 when the Kickstart of the System section is the
-  CD32's (40.60), with or without a disc: AGA, 68020, 2 MB Chip RAM, no
-  floppy drive and no hard disk, the CD32 pad in the joystick port (3.10).
+  CD32's (40.60), with or without a disc: AGA, 68020 (or 68030), 2 MB Chip
+  RAM, Fast RAM if chosen, no
+  floppy drive and no hard disk, the CD32 pad in the joystick port (3.9).
   Without a disc it starts with its boot animation. Both ROMs are
   copyrighted and not included. Saved games and settings are kept in
   nvram/cd32.nvr.
@@ -417,14 +489,141 @@ CONTENTS
   (bookmarks, settings) is kept in nvram/cdtv.nvr. The front panel buttons
   are four PC keys (2.2); after the boot the CDTV's audio player reads them
   from the keyboard line, so it answers them only with the keyboard
-  connected (3.10).
+  connected (3.9).
 
   CDTV disc                                                         cd.image
      As for the CD32. Audio CDs play in the CDTV's own audio player.
      Values: absolute path or empty                          Applies: RESTART
 
   ---------------------------------------------------------------------------
-  3.8   SAVED STATE
+  3.8   CD-ROM DRIVE (EXPERT MODE)
+  ---------------------------------------------------------------------------
+
+  A CD-ROM drive for the machines with floppy drives; hidden on a CD32 or
+  CDTV, which have their own.
+
+  CD-ROM                                                       cdrom.enabled
+     Adds the drive, the device CD0:. It needs no driver on the Amiga.
+     Values: true / false (default false)                    Applies: RESTART
+
+  Disc                                                           cdrom.image
+     .iso, .cue, or a zip holding one; empty for an empty drive. Read-only,
+     the volume takes the disc's own name (AmigaOS3.5: for the OS 3.5 CD).
+     The disc can be changed or ejected while the Amiga runs, here or by
+     dropping an image on the window.
+     Values: absolute path or empty                             Applies: LIVE
+
+  The drive is also the exec device amijacd.device, unit 0, which behaves as
+  a SCSI CD-ROM drive: audio CD players use it, and so can the Amiga's own CD
+  filesystems (CacheCDFS, CDFileSystem) through a mount file.
+
+  INSTALLING AMIGAOS 3.5 OR 3.9
+
+  Needed: the A1200 Kickstart 3.1 (40.68), the Workbench 3.1 disk (disk 2 of
+  6, not Install) and the AmigaOS CD image. None of them is included.
+
+    1. Press the A1200 button (3.2) and choose at least 4 MB of Fast RAM
+       (8 MB for OS 3.9). OS 3.9 is best installed with the 68030.
+    2. Hard disks, unit 1: an empty folder, or a new image made with the New
+       button; Boot ticked, padlock open.
+    3. CD-ROM: tick the box and choose the AmigaOS CD image.
+    4. Put the Workbench 3.1 disk in DF0 and press OK.
+    5. From a Shell, copy it to the hard disk and make its Fonts drawer:
+          Copy DF0: TO DH0: ALL CLONE
+          MakeDir DH0:Fonts
+    6. Eject the floppy and restart: the Amiga boots from the hard disk.
+    7. Open the CD's icon and start its installation program. OS 3.5 installs
+       in two passes with a restart in between; OS 3.9 in one, "full
+       installation over OS3.0".
+
+  ---------------------------------------------------------------------------
+  3.9   GAME PORTS
+  ---------------------------------------------------------------------------
+
+  Port 0 / Port 1                     input.port0.device / input.port1.device
+     Port 0 is the mouse port, Port 1 the joystick port.
+
+       Mouse                 host mouse                       mouse
+       Joystick (real)       physical joystick or gamepad     joystick-real
+       Joystick (keyboard)   keyboard-emulated joystick       joystick-keyboard
+       Empty                 nothing connected                none
+
+     "Joystick (keyboard)" shows a "..." button for the key mapping (3.18.1).
+     During a remote session only your own port can be set.
+     Applies: LIVE
+
+  On a CD32 the joystick port holds the CD32 pad, and its entries are named
+  "Joypad (real)" and "Joypad (keyboard)". The red button is fire; the other
+  six buttons (blue, green, yellow, rewind, forward, play/pause) have their
+  own keys in the keyboard mapping (3.18.1), and a real controller's buttons
+  are assigned with the "..." button of "Joypad (real)" (3.18.3).
+
+  Keyboard connected                                           cd32.keyboard
+     Shown only on a CD32. An Amiga keyboard plugged into the CD32, as with
+     the SX-1 and SX32 expansions. Unticked, the PC keyboard drives only the
+     pad.
+     Values: true / false (default false)                    Applies: RESTART
+
+  CDTV keyboard connected                                      cdtv.keyboard
+     Shown only on a CDTV. The CD-1221 keyboard, sold apart from the CDTV.
+     Unticked, the PC keyboard reaches no Amiga keyboard; the four front
+     panel keys still work during the boot.
+     Values: true / false (default false)                    Applies: RESTART
+
+  ---------------------------------------------------------------------------
+  3.10  AUDIO / VIDEO
+  ---------------------------------------------------------------------------
+
+  Rendering                                                   video.renderer
+     Software (Java2D, default) or OpenGL (required for shaders). OpenGL is
+     not faster; choose it for shaders.
+     Values: software / opengl                               Applies: RESTART
+
+  Shader                                                        video.shader
+     RetroArch preset from shaders/ (*.glslp, *.slangp), or None. OpenGL
+     only; the row is hidden otherwise. Slang presets are supported but not
+     shipped; see shaders/Mega_Bezel_Packs/readme.txt. The "..." button opens
+     the parameters of the active shader (3.18.2).
+     Values: path inside shaders/ without extension, or none    Applies: LIVE
+
+  Graphics board shader                                     video.shader.rtg
+     Shader of the AmiJa graphics board's screen (3.2); OpenGL only.
+     Values: same (as the Amiga screen, default), none, or a preset as above
+                                                                Applies: LIVE
+
+  Window mode                                               video.windowMode
+     Values: windowed / fullscreen / borderless-windowed     Applies: RESTART
+
+  Monitor                                                      video.monitor
+     0 = primary. A missing monitor falls back to the primary one. Shown with
+     more than one monitor.
+     Values: 0, 1, 2, ...                                    Applies: RESTART
+
+  Integer scaling                                       video.integerScaling
+     Integer magnification of the emulated picture. The window cannot exceed
+     the screen: PAL with overscan at 2x (1448x1152) does not fit 1920x1080.
+     Values: 1, 2, 3, ...                                    Applies: RESTART
+
+  Enable overscan                                     video.overscan.enabled
+     Shows the full video area including borders.
+       on     PAL 724x576     NTSC 724x480
+       off    PAL 640x512     NTSC 640x400, the standard picture from
+              line 44 (PAL lines 44-299, NTSC 44-243)
+     Values: true / false                                    Applies: RESTART
+
+  Show power/drive LED panel                                    leds.visible
+     Power (also audio filter state), floppy LEDs, one hard disk LED per
+     unit, CD on a CD32, a CDTV or with the CD-ROM drive, plus NET during
+     remote play, SER while a null modem cable is plugged in or waiting, and
+     MISTER while the MiSTer output runs.
+     Values: true / false                                       Applies: LIVE
+
+  Floppy sound volume                                    floppy.sound.volume
+     Mechanical drive sounds; about 6 dB per step. 0 = mute.
+     Values: 0 - 10                                             Applies: LIVE
+
+  ---------------------------------------------------------------------------
+  3.11  SAVED STATE
   ---------------------------------------------------------------------------
 
   Five slots, one tab each (savestate/Slot1/ ... Slot5/). Each tab shows a
@@ -441,13 +640,14 @@ CONTENTS
   A legacy savestate/state1.a5s is migrated to Slot 1 automatically.
 
   ---------------------------------------------------------------------------
-  3.9   REWIND
+  3.12  REWIND
   ---------------------------------------------------------------------------
 
   History to keep                                             rewind.seconds
      AmiJa keeps one snapshot per second of play, in memory. Lengths that
      exceed the memory available for the history are disabled; the maximum
-     is shown next to the list.
+     is shown next to the list. Not available while a writable folder is
+     mounted as a hard disk (3.5).
      Values: 0 (off) / 30 / 60 / 120 / 300 / 600 (default 60)  Applies: LIVE
 
   Rewind bar
@@ -457,41 +657,7 @@ CONTENTS
      AmiJa asks whether to rewind or restart.
 
   ---------------------------------------------------------------------------
-  3.10   GAME PORTS
-  ---------------------------------------------------------------------------
-
-  Port 0 / Port 1                     input.port0.device / input.port1.device
-     Port 0 is the mouse port, Port 1 the joystick port.
-
-       Mouse                 host mouse                       mouse
-       Joystick (real)       physical joystick or gamepad     joystick-real
-       Joystick (keyboard)   keyboard-emulated joystick       joystick-keyboard
-       Empty                 nothing connected                none
-
-     "Joystick (keyboard)" shows a "..." button for the key mapping (3.16.1).
-     During a remote session only your own port can be set.
-     Applies: LIVE
-
-  On a CD32 the joystick port holds the CD32 pad, and its entries are named
-  "Joypad (real)" and "Joypad (keyboard)". The red button is fire; the other
-  six buttons (blue, green, yellow, rewind, forward, play/pause) have their
-  own keys in the keyboard mapping (3.16.1), and a real controller's buttons
-  are assigned with the "..." button of "Joypad (real)" (3.16.3).
-
-  Keyboard connected                                           cd32.keyboard
-     Shown only on a CD32. An Amiga keyboard plugged into the CD32, as with
-     the SX-1 and SX32 expansions. Unticked, the PC keyboard drives only the
-     pad.
-     Values: true / false (default false)                    Applies: RESTART
-
-  CDTV keyboard connected                                      cdtv.keyboard
-     Shown only on a CDTV. The CD-1221 keyboard, sold apart from the CDTV.
-     Unticked, the PC keyboard reaches no Amiga keyboard; the four front
-     panel keys still work during the boot.
-     Values: true / false (default false)                    Applies: RESTART
-
-  ---------------------------------------------------------------------------
-  3.11   REMOTE PLAY
+  3.13  REMOTE PLAY
   ---------------------------------------------------------------------------
 
   The host runs the emulation and streams video and audio; the guest sends
@@ -529,7 +695,7 @@ CONTENTS
      Values: lan / internet (default lan)            Applies: on start hosting
 
   IPv6                                                       remoteplay.ipv6
-     Shown next to "Who can join" with Internet only. Puts this machine's
+     Shown in expert mode, with Internet only. Puts this machine's
      global IPv6 addresses in the invitation. IPv6 needs no port opening, so
      it is often the way in when the provider puts IPv4 behind a shared
      address (CGNAT). The router's IPv6 firewall may still refuse incoming
@@ -644,7 +810,7 @@ CONTENTS
 
   When a session starts, each player is shown a short summary of their own
   controls: the port they drive, the device plugged into it and whether the
-  keyboard is shared. They can be changed in Game ports (3.10).
+  keyboard is shared. They can be changed in Game ports (3.9).
 
   TROUBLESHOOTING
 
@@ -701,12 +867,12 @@ CONTENTS
   one side, the other waits. Loading a saved state, rewinding or restarting
   the machine unplugs it: host or join again. The Status line shows the
   delay of the cable, the network round trip and how often this machine had
-  to wait for the other; the LED panel shows a SER light (3.13).
+  to wait for the other; the LED panel shows a SER light (3.10).
 
-  Remote play and the MiSTer output (3.12) cannot run together.
+  Remote play and the MiSTer output (3.14) cannot run together.
 
   ---------------------------------------------------------------------------
-  3.12   MISTER (GROOVY)
+  3.14  MISTER (GROOVY)
   ---------------------------------------------------------------------------
 
   Sends the picture and the sound over Ethernet to a MiSTer FPGA running the
@@ -717,7 +883,7 @@ CONTENTS
 
   Requirements: the Groovy core loaded on the MiSTer before pressing Start,
   and a wired connection (direct cable or switch). Over Wi-Fi the picture
-  breaks up. The output cannot run together with remote play (3.11).
+  breaks up. The output cannot run together with remote play (3.13).
 
   While the output runs, the LED panel shows a MISTER light, lit while the
   MiSTer is receiving the picture.
@@ -735,7 +901,7 @@ CONTENTS
   Controls                                                     mister.inputs
        PC        the PC's mouse, keyboard and joysticks (default)     pc
        MiSTer    the devices plugged into the MiSTer                  mister
-     With MiSTer, each game port (3.10) takes the matching MiSTer device: its
+     With MiSTer, each game port (3.9) takes the matching MiSTer device: its
      mouse, its joysticks (the first one to the first port set to a real
      joystick), or its keyboard with the keyboard joystick keys; the rest of
      its keyboard is the Amiga keyboard, and the PC's controls are ignored.
@@ -781,52 +947,58 @@ CONTENTS
      2 seconds and the Status line says why.
 
   ---------------------------------------------------------------------------
-  3.13   AUDIO / VIDEO
+  3.15  CRT (DIRECT) - EXPERIMENTAL
   ---------------------------------------------------------------------------
 
-  Rendering                                                   video.renderer
-     Software (Java2D, default) or OpenGL (required for shaders). OpenGL is
-     not faster; choose it for shaders.
-     Values: software / opengl                               Applies: RESTART
+  Shows the picture on a 15 kHz CRT (a TV through SCART, an arcade or a 1084
+  monitor) plugged into a second video output of the PC, in the Amiga's own
+  video modes: PAL or NTSC, progressive or interlaced. Keyboard and mouse
+  stay with the emulator's window.
 
-  Shader                                                        video.shader
-     RetroArch preset from shaders/ (*.glslp, *.slangp), or None. OpenGL
-     only. Slang presets are supported but not shipped; see
-     shaders/Mega_Bezel_Packs/readme.txt. The "..." button opens the
-     parameters of the active shader (3.16.2).
-     Values: path inside shaders/ without extension, or none    Applies: LIVE
+  Windows, and Linux with an X11 session; not available under Wayland. It has
+  been tried on few graphics cards: whether it works depends on the card, its
+  driver and the adapter, which must all accept a 15 kHz signal.
 
-  Window mode                                               video.windowMode
-     Values: windowed / fullscreen / borderless-windowed     Applies: RESTART
+  WARNING: a monitor that is not made for 15 kHz can be damaged by these
+  modes. Choose only a monitor you know to be a 15 kHz one.
 
-  Monitor                                                      video.monitor
-     0 = primary. A missing monitor falls back to the primary one.
-     Values: 0, 1, 2, ...                                    Applies: RESTART
+  CRT monitor                                                    crt.display
+     The monitor that is the CRT. Never the primary one, and it must be part
+     of the desktop (extend the desktop to it in the display settings).
 
-  Integer scaling                                       video.integerScaling
-     Integer magnification of the emulated picture. The window cannot exceed
-     the screen: PAL with overscan at 2x (1448x1152) does not fit 1920x1080.
-     Values: 1, 2, 3, ...                                    Applies: RESTART
+  Super resolution                                              crt.superres
+     Native sends 768 pixels per line at 14.19 MHz. 2x and 4x draw each pixel
+     2 or 4 times with the same picture on the tube, for outputs that refuse
+     a low pixel clock (many HDMI or DisplayPort adapters).
+     Values: 1 / 2 / 4 (default 1)                          Applies: on Start
 
-  Enable overscan                                     video.overscan.enabled
-     Shows the full video area including borders.
-       on     PAL 724x576     NTSC 724x480
-       off    PAL 640x512     NTSC 640x400, the standard picture from
-              line 44 (PAL lines 44-299, NTSC 44-243)
-     Values: true / false                                    Applies: RESTART
+  Interlace                                                    crt.interlace
+     Interlaced screens are sent as real interlaced fields; off, one field at
+     a time in the progressive mode.
+     Values: true / false (default true)                    Applies: on Start
 
-  Show power/drive LED panel                                    leds.visible
-     Power (also audio filter state), floppy and hard disk LEDs, CD on a
-     CD32 or CDTV, plus NET during remote play, SER while a null modem cable
-     is plugged in or waiting, and MISTER while the MiSTer output runs.
-     Values: true / false                                       Applies: LIVE
+  Amiga modes: Install / Remove / Export
+     Windows only: Install writes the Amiga modes for that monitor (its EDID,
+     and the mode table of CRT Emudriver or of an Intel driver that has one),
+     after the administrator prompt; restart the PC afterwards. Remove takes
+     away what Install wrote and puts back an EDID written by another
+     program. On Linux the modes are made when the output starts and removed
+     when it stops. Export writes the EDID and the modelines to the crt/
+     folder, for use without this popup.
 
-  Floppy sound volume                                    floppy.sound.volume
-     Mechanical drive sounds; about 6 dB per step. 0 = mute.
-     Values: 0 - 10                                             Applies: LIVE
+  Position                                         crt.hshift / crt.vshift
+     Shift of the picture on the tube, to centre it while watching the CRT.
+     Values: -64 - 64 pixels; -20 - 20 lines (default 0)        Applies: LIVE
+
+  Status
+     The mode on the tube, or why the output does not run.
+
+  Output: Start / Stop
+     The output never starts by itself. It cannot run together with the
+     MiSTer output (3.14).
 
   ---------------------------------------------------------------------------
-  3.14   GUI
+  3.16  GUI
   ---------------------------------------------------------------------------
 
   Language                                                       ui.language
@@ -841,7 +1013,7 @@ CONTENTS
                                                             Applies: RELAUNCH
 
   ---------------------------------------------------------------------------
-  3.15   OPTIONAL FILES
+  3.17  OPTIONAL FILES
   ---------------------------------------------------------------------------
 
   Downloads, on request, two packages AmiJa cannot redistribute, directly
@@ -854,33 +1026,33 @@ CONTENTS
   packages are installed. See THIRD-PARTY-NOTICES.md, section 5.
 
   ---------------------------------------------------------------------------
-  3.16   SUB-DIALOGS
+  3.18  SUB-DIALOGS
   ---------------------------------------------------------------------------
 
-  3.16.1   KEYBOARD JOYSTICK KEYS
+  3.18.1   KEYBOARD JOYSTICK KEYS
 
-     One row per direction and Fire. Click a button and press the new key;
-     ESC cancels (and cannot be assigned). A key can serve only one function
-     across both ports. "Reset to defaults" restores the port's keys.
+     One row per direction, Fire and Fire 2, the joystick's second button.
+     Click a button and press the new key; ESC cancels (and cannot be
+     assigned). A key can serve only one function across both ports. "Reset to defaults" restores the port's keys.
 
-       Port 0    W A S D, right Ctrl
-       Port 1    arrow keys, left Ctrl
+       Port 0    W A S D, right Ctrl, Q
+       Port 1    arrow keys, left Ctrl, left Alt
 
-     On a CD32 the joystick port also lists the pad's six other buttons:
-     blue, green, yellow, rewind, forward and play/pause.
+     On a CD32 Fire 2 is the pad's blue button, and the joystick port also
+     lists the other five: green, yellow, rewind, forward and play/pause.
 
-     Keys: input.portN.joystick.up / down / right / left / fire, and on a
-     CD32 .blue / .green / .yellow / .rewind / .forward / .play
+     Keys: input.portN.joystick.up / down / right / left / fire / blue (Fire
+     2), and on a CD32 .green / .yellow / .rewind / .forward / .play
      Values: KeyEvent VK_ name without prefix (W, UP, SPACE, NUMPAD5); for
      duplicated keys append the side (CONTROL:LEFT, SHIFT:RIGHT).
      Applies: LIVE
 
-  3.16.2   SHADER PARAMETERS
+  3.18.2   SHADER PARAMETERS
 
      One slider per "#pragma parameter" of the preset, applied immediately.
      Values are saved as <preset>.params next to the preset.
 
-  3.16.3   JOYPAD BUTTONS
+  3.18.3   JOYPAD BUTTONS
 
      The buttons of a real controller used as the CD32 pad. Click a pad
      button, then press the controller button to assign; ESC cancels.
@@ -895,12 +1067,15 @@ CONTENTS
      BUTTONn for a raw button; empty = unassigned            Applies: LIVE
 
   ---------------------------------------------------------------------------
-  3.17   BUTTON BAR
+  3.19  BUTTON BAR
   ---------------------------------------------------------------------------
 
     About             version, author and project page
     Take Screenshot   saves the emulated picture to
                       screenshots/screenshot_<date>_<time>.png
+    Paste Text        types the text of the PC's clipboard on the Amiga
+                      keyboard; characters missing from the Amiga's USA
+                      keymap are skipped
     Soft Reset        saves the configuration and resets the CPU; memory is
                       preserved
     Restart           saves the configuration and rebuilds the machine (cold
@@ -950,7 +1125,7 @@ CONTENTS
   Values as in 3.2. Applies: BOOT
 
   Profile selection: AGA when the WHDLoad slave requires it, a file name
-  contains "AGA" or "CD32" as a word, or a hard disk image is 1 GB or
+  says "AGA" or "CD32", or a hard disk image is 1 GB or
   larger; hard disk when a hard disk or WHDLoad
   archive is active; floppy otherwise. A slave requiring a 68020 always gets
   one. Video mode: NTSC when an active file name contains "NTSC" or "(USA)"
@@ -967,7 +1142,9 @@ CONTENTS
   Amiga Game Selector (AGS_Retroarch_*.hdf) run on the A1200 profile, and
   AmigaVision's saves image, AmigaVision-Saves.hdf, is mounted next to it
   when it sits in the same folder. Both need the A1200 Kickstart 3.1
-  (40.68) in the Kickstart folder.
+  (40.68) in the Kickstart folder. Three recent conversions get a 68030 and
+  8 MB of Fast RAM: Shinobi AGA (hard disk image), Loom and Zak McKracken for
+  the CD32, the last two recognised by the name written on the disc.
 
   ---------------------------------------------------------------------------
   4.3   REMOTE PLAY
@@ -1066,7 +1243,7 @@ CONTENTS
     serial.mode
         What is plugged into the serial port at boot: off (nothing) or
         loopback (a plug that wires the port back on itself). A null modem
-        cable is started from the Remote play section (3.11) every time,
+        cable is started from the Remote play section (3.13) every time,
         never at boot.
         Values: off / loopback (default off)                   Applies: BOOT
 
@@ -1092,79 +1269,90 @@ CONTENTS
   auto.hd.*                      4.2                          BOOT
   auto.kickstart.dir             System (3.2)                 BOOT
   auto.kickstart13.path          System (3.2)                 -
+  auto.kickstart205.path         System (3.2)                 -
   auto.kickstart31.a1200.path    System (3.2)                 -
   auto.kickstart31.path          System (3.2)                 -
   blitter.immediate              4.6                          BOOT
   cd.image                       Drives (3.3) / CD (3.7)      RESTART
   cd32.extrom.path               System (3.2)                 RESTART
-  cd32.keyboard                  Game ports (3.10)            RESTART
+  cd32.keyboard                  Game ports (3.9)             RESTART
+  cdrom.enabled                  CD-ROM drive (3.8)           RESTART
+  cdrom.image                    CD-ROM drive (3.8)           LIVE
   cdtv.extrom.path               System (3.2)                 RESTART
-  cdtv.keyboard                  Game ports (3.10)            RESTART
-  chipram.kb                     System (3.2)                 BOOT
+  cdtv.keyboard                  Game ports (3.9)             RESTART
+  chipram.kb                     System (3.2)                 RESTART
   chipset                        System (3.2)                 RESTART
   chooser.*.lastDirectory        4.1                          -
   cpu.model                      System (3.2)                 RESTART
+  crt.display                    CRT (3.15)                   on Start
+  crt.hshift                     CRT (3.15)                   LIVE
+  crt.interlace                  CRT (3.15)                   on Start
+  crt.superres                   CRT (3.15)                   on Start
+  crt.vshift                     CRT (3.15)                   LIVE
   drive.df0..3.disk              Drives (3.3) / Floppy (3.4)  LIVE
   drive.df0..3.enabled           Floppy drives (3.4)          LIVE
   drive.df0..3.readonly          Floppy drives (3.4)          LIVE
-  fastram.kb                     System (3.2)                 BOOT
-  floppy.sound.volume            Audio / Video (3.13)         LIVE
-  hd.master.disk                 Drives (3.3) / Hard d. (3.5) BOOT
-  hd.master.enabled              Hard disks (3.5)             BOOT
-  hd.master.readonly             Hard disks (3.5)             BOOT
-  hd.slave.disk                  Drives (3.3) / Hard d. (3.5) BOOT
-  hd.slave.enabled               Hard disks (3.5)             BOOT
-  hd.slave.readonly              Hard disks (3.5)             BOOT
-  input.joypad.*                 Joypad buttons (3.16.3)      LIVE
-  input.port0.device             Game ports (3.10)            LIVE
-  input.port0.joystick.*         Joystick keys (3.16.1)       LIVE
-  input.port1.device             Game ports (3.10)            LIVE
-  input.port1.joystick.*         Joystick keys (3.16.1)       LIVE
-  kickstart.path                 System (3.2)                 BOOT
-  leds.visible                   Audio / Video (3.13)         LIVE
-  mister.audio                   MiSTer (3.12)                on Start
-  mister.audiolead               MiSTer (3.12)                on Start
+  fastram.kb                     System (3.2)                 RESTART
+  floppy.sound.volume            Audio / Video (3.10)         LIVE
+  hd.0..3.bootpri                Hard disks (3.5)             BOOT
+  hd.0..3.device                 Hard disks (3.5)             BOOT
+  hd.0..3.path                   Drives (3.3) / Hard d. (3.5) BOOT
+  hd.0..3.readonly               Hard disks (3.5)             BOOT
+  hd.0..3.type                   Hard disks (3.5)             BOOT
+  hd.0..3.volume                 Hard disks (3.5)             BOOT
+  input.joypad.*                 Joypad buttons (3.18.3)      LIVE
+  input.port0.device             Game ports (3.9)             LIVE
+  input.port0.joystick.*         Joystick keys (3.18.1)       LIVE
+  input.port1.device             Game ports (3.9)             LIVE
+  input.port1.joystick.*         Joystick keys (3.18.1)       LIVE
+  kickstart.path                 System (3.2)                 RESTART
+  leds.visible                   Audio / Video (3.10)         LIVE
+  mister.audio                   MiSTer (3.14)                on Start
+  mister.audiolead               MiSTer (3.14)                on Start
   mister.bind                    4.4                          on Start
-  mister.color                   MiSTer (3.12)                on Start
-  mister.compression             MiSTer (3.12)                on Start
-  mister.expert                  MiSTer (3.12)                LIVE
-  mister.host                    MiSTer (3.12)                on Start
-  mister.hshift                  MiSTer (3.12)                LIVE
-  mister.inputs                  MiSTer (3.12)                on Start
+  mister.color                   MiSTer (3.14)                on Start
+  mister.compression             MiSTer (3.14)                on Start
+  mister.expert                  MiSTer (3.14)                LIVE
+  mister.host                    MiSTer (3.14)                on Start
+  mister.hshift                  MiSTer (3.14)                LIVE
+  mister.inputs                  MiSTer (3.14)                on Start
   mister.mtu                     4.4                          on Start
-  mister.vshift                  MiSTer (3.12)                LIVE
+  mister.vshift                  MiSTer (3.14)                LIVE
   overlay.fps.enabled            4.5                          BOOT
   overlay.framecounter.enabled   4.5                          BOOT
-  remoteplay.access              Remote play (3.11)           on hosting
-  remoteplay.audio.mode          Remote play (3.11)           next connection
-  remoteplay.bind                Remote play (3.11)           on hosting
-  remoteplay.guest.allowreset    Remote play (3.11)           next connection
-  remoteplay.guest.keyboard      Remote play (3.11)           next connection
-  remoteplay.guest.port          Remote play (3.11)           next connection
-  remoteplay.ipv6                Remote play (3.11)           on hosting
-  remoteplay.last.host           Remote play (3.11)           -
-  remoteplay.port                Remote play (3.11)           on hosting
-  remoteplay.spectators.max      Remote play (3.11)           next connection
-  remoteplay.stun                Remote play (3.11)           on hosting
+  remoteplay.access              Remote play (3.13)           on hosting
+  remoteplay.audio.mode          Remote play (3.13)           next connection
+  remoteplay.bind                Remote play (3.13)           on hosting
+  remoteplay.guest.allowreset    Remote play (3.13)           next connection
+  remoteplay.guest.keyboard      Remote play (3.13)           next connection
+  remoteplay.guest.port          Remote play (3.13)           next connection
+  remoteplay.ipv6                Remote play (3.13)           on hosting
+  remoteplay.last.host           Remote play (3.13)           -
+  remoteplay.port                Remote play (3.13)           on hosting
+  remoteplay.spectators.max      Remote play (3.13)           next connection
+  remoteplay.stun                Remote play (3.13)           on hosting
   remoteplay.stun.servers        4.3                          on hosting
   remoteplay.upnp.gateway        4.3                          -
-  rewind.seconds                 Rewind (3.9)                 LIVE
-  savestate.slot                 Saved state (3.8)            LIVE
-  serial.link.address            Remote play (3.11)           -
+  rewind.seconds                 Rewind (3.12)                LIVE
+  rtg.monitor.install            System (3.2)                 BOOT
+  rtg.vram.kb                    System (3.2)                 RESTART
+  savestate.slot                 Saved state (3.11)           LIVE
+  serial.link.address            Remote play (3.13)           -
   serial.link.delay.ms           4.8                          next cable
-  serial.link.port               Remote play (3.11)           on hosting
+  serial.link.port               Remote play (3.13)           on hosting
   serial.mode                    4.8                          BOOT
-  slowram.kb                     System (3.2)                 BOOT
-  ui.language                    GUI (3.14)                   BOOT
+  slowram.kb                     System (3.2)                 RESTART
+  ui.language                    GUI (3.16)                   BOOT
   ui.popup.expanded              F12 popup (3)                -
-  ui.scale                       GUI (3.14)                   RELAUNCH
-  video.integerScaling           Audio / Video (3.13)         RESTART
+  ui.scale                       GUI (3.16)                   RELAUNCH
+  video.integerScaling           Audio / Video (3.10)         RESTART
   video.mode                     System (3.2)                 RESTART
-  video.monitor                  Audio / Video (3.13)         RESTART
-  video.overscan.enabled         Audio / Video (3.13)         RESTART
-  video.renderer                 Audio / Video (3.13)         RESTART
-  video.shader                   Audio / Video (3.13)         LIVE
-  video.windowMode               Audio / Video (3.13)         RESTART
+  video.monitor                  Audio / Video (3.10)         RESTART
+  video.overscan.enabled         Audio / Video (3.10)         RESTART
+  video.renderer                 Audio / Video (3.10)         RESTART
+  video.shader                   Audio / Video (3.10)         LIVE
+  video.shader.rtg               Audio / Video (3.10)         LIVE
+  video.windowMode               Audio / Video (3.10)         RESTART
   whdload.enabled                WHDLoad (3.6)                BOOT
   whdload.file                   Drives (3.3) / WHDLoad (3.6) BOOT
   whdload.prefs.*                4.7                          BOOT

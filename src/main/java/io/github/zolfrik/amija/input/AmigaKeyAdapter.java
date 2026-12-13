@@ -296,6 +296,11 @@ public class AmigaKeyAdapter extends KeyAdapter {
         }
     }
 
+    /** True while this adapter holds any key pressed on the Amiga, the two shifts included. */
+    public boolean holdsKeys() {
+        return !pressedKeys.isEmpty() || lShiftDown || rShiftDown;
+    }
+
     /**
      * Stops the shift poller and the focus listener. To be called when the adapter is removed (e.g. emulator
      * restart) so no orphan EDT timers are left.

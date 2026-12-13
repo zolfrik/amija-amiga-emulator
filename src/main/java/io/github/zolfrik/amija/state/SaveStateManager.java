@@ -92,7 +92,7 @@ public final class SaveStateManager {
      * CDTV's DMAC and its drive's audio player; Paula keeps the queue order of its deferred
      * interrupt events.
      */
-    private static final int VERSION = 7;
+    private static final int VERSION = 8;
 
     /** How many state slots exist. They are numbered from 1 to {@code SLOT_COUNT}. */
     public static final int SLOT_COUNT = 5;
@@ -225,6 +225,7 @@ public final class SaveStateManager {
             GamePort port1, GamePort port2, AmigaConfig cfg, MasterClock.Limiter limiter)
             throws IOException {
         advanceToBoundary(agnus, cpu, eventBus, limiter);
+        agnus.beforeStateSaved();
         List<Object> roots = buildRoots(cpu, eventBus, agnus, port1, port2);
         byte[] configBlob = encodeConfig(cfg.snapshot());
 
@@ -461,6 +462,8 @@ public final class SaveStateManager {
         // see at all, is rebuilt from this state at the end of the load
         // (agnus.rebuildAutoconfigMapping()).
         for (Object dev : agnus.autoConfigDevicesForState()) add(roots, dev);
+        // The RTG board: its video memory, palette and display registers.
+        add(roots, agnus.getRtgBoard());
 
         add(roots, agnus.getDf0());
         add(roots, agnus.getDf1());
@@ -561,6 +564,7 @@ public final class SaveStateManager {
         b.append("chip=").append(c.chipRamKb()).append(';');
         b.append("slow=").append(c.slowRamKb()).append(';');
         b.append("fast=").append(c.fastRamKb()).append(';');
+        b.append("rtg=").append(c.rtgVramKb()).append(';');
         b.append("video=").append(c.videoMode()).append(';');
         b.append("ks=").append(baseName(c.kickstartPath())).append(';');
         for (int i = 0; i < 4; i++) {

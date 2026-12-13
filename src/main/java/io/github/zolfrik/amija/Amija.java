@@ -67,7 +67,8 @@ import io.github.zolfrik.amija.net.RemotePlayHost;
 import io.github.zolfrik.amija.net.RemotePlayProtocol;
 import io.github.zolfrik.amija.net.RemotePlaySettings;
 import io.github.zolfrik.amija.net.VideoReceiver;
-import io.github.zolfrik.amija.audio.JavaSoundAudioOutput;
+import io.github.zolfrik.amija.audio.AudioOutput;
+import io.github.zolfrik.amija.audio.JavaSoundPlayer;
 import io.github.zolfrik.amija.net.mister.GroovyModeline;
 import io.github.zolfrik.amija.net.mister.MisterControl;
 import io.github.zolfrik.amija.net.mister.MisterOutput;
@@ -103,7 +104,6 @@ import java.io.IOException;
 import java.nio.file.Paths;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Properties;
@@ -125,39 +125,10 @@ import javax.swing.UnsupportedLookAndFeelException;
  * host mouse released; when it closes the machine restarts (cold, or resuming) and the
  * mouse is captured again.
  */
-public class Amija implements RemotePlayControl, MisterControl {
+public class Amija implements RemotePlayControl, MisterControl,
+        io.github.zolfrik.amija.display.crt.CrtControl {
 
     private static final boolean VERBOSE = false;
-
-    /**
-     * JIT tuning passed to every JVM that runs the emulator. These options change only how
-     * HotSpot generates machine code: the emulated behaviour, and therefore every reference
-     * the project is validated against, is untouched by construction.
-     *
-     * <p>The emulation loop is one very large method ({@code AbstractAgnus.risingEdge},
-     * ~1880 bytecodes) invoked 7.09 million times a second. At the default limits the
-     * per-cycle helpers it calls stay real call instructions: raising the limits lets them
-     * fold into the loop body. Measured on a demo workload with the A/B bench in
-     * {@code tools/ab-bench}: <b>-2 %</b> of wall-time, reproduced in two independent
-     * sessions with six adjacent pairs agreeing in sign each time.
-     *
-     * <p><b>The optimum is not monotonic: more inlining is worse.</b> Doubling these values
-     * ({@code MaxInlineSize=200 FreqInlineSize=1000 InlineSmallCode=5000 MaxInlineLevel=20})
-     * measures <b>+3.8 %</b>, a slowdown twice the size of the gain, because the compiled
-     * body outgrows the register file and the instruction cache. Neither half of the set
-     * pays on its own: the effect belongs to the combination. Re-measure before changing a
-     * number, and never extrapolate one.
-     *
-     * <p>The same four options are passed by the native launcher, so they must be kept in
-     * step with {@code packaging/build-image.sh} and {@code packaging/build-image.ps1} in
-     * the public tree. Details and method: {@code docs/performance-jit-plan-2026-09-25.md}.
-     */
-    static final String[] JIT_OPTIONS = {
-        "-XX:MaxInlineSize=100",
-        "-XX:FreqInlineSize=500",
-        "-XX:InlineSmallCode=3000",
-        "-XX:MaxInlineLevel=15",
-    };
 
     // Current video mode (PAL/NTSC): read from the config at every cold start
     // (bootMachine). Changing it in the F12 popup takes effect only after a cold restart.
@@ -199,6 +170,8 @@ public class Amija implements RemotePlayControl, MisterControl {
     private AmigaKeyAdapter keyAdapter;
     /** The PC's keyboard on its way to the Amiga: closed while the MiSTer's drives it. */
     private GatedKeyTarget pcKeyboard;
+    /** The paste in progress (Ctrl+Shift+V or the popup's "Paste Text"), or null. */
+    private io.github.zolfrik.amija.input.TextTyper textTyper;
     /** The MiSTer's controls on the current machine, or null without a MiSTer output. */
     private MisterInputApplier misterApplier;
     private AmigaJoystickKeyAdapter joystickAdapter;
@@ -213,6 +186,7 @@ public class Amija implements RemotePlayControl, MisterControl {
     private RemotePlayHost remotePlayHost;
     /** Output to a MiSTer running the Groovy core, or {@code null}. Survives machine rebuilds. */
     private volatile MisterOutput misterOutput;
+    private volatile io.github.zolfrik.amija.display.crt.CrtOutput crtOutput;
     /** Port forwarding on the router while hosting (section 7.1); null if not requested. */
     /** What makes the stream host reachable; null while not hosting. */
     private volatile HostExposure hostExposure;
@@ -222,7 +196,8 @@ public class Amija implements RemotePlayControl, MisterControl {
     private RemotePlaySettings remotePlaySettings = RemotePlaySettings.off();
     /** The serial port of the machine and what is plugged into it. */
     private final io.github.zolfrik.amija.net.serial.SerialPortService serialPort =
-            new io.github.zolfrik.amija.net.serial.SerialPortService(() -> misterOutput != null);
+            new io.github.zolfrik.amija.net.serial.SerialPortService(
+                    () -> misterOutput != null || crtOutput != null);
     /** Guest side: gathers the local gestures into the packet to send. */
     private RemoteInputSender remoteInputSender;
     // --- Connecting to a host: the session opens with the popup STILL OPEN ---------------
@@ -241,8 +216,6 @@ public class Amija implements RemotePlayControl, MisterControl {
     private volatile String remotePlayLastError;
     private boolean pendingLeave;
     private final FloppySound[] floppySounds = new FloppySound[4];
-    // Where the drive sounds go besides the PC: set while the MiSTer takes the audio.
-    private volatile java.util.function.BooleanSupplier floppySoundRoute;
     private final java.util.List<HardFile> hardFiles = new java.util.ArrayList<>();
     // Activity sources for the display's HD LED, one per unit (WHDLoad, master, slave), in
     // the order they appear from left to right.
@@ -415,7 +388,7 @@ public class Amija implements RemotePlayControl, MisterControl {
         // A disk dropped on a drive updates the config in memory, so the F12 popup shows the
         // path in that drive (and saves it if the user confirms with OK).
         display.setDiskDropListener(this::rememberDroppedDisk);
-        display.setShaderPreset(resolveShaderPath(config.shader()));
+        applyShaders();
         installConfigHotkey();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -539,6 +512,9 @@ public class Amija implements RemotePlayControl, MisterControl {
         if (remotePlayHost != null || isGuest() || joining) {
             return Messages.t("msg.mister.remotebusy");
         }
+        if (crtOutput != null) {
+            return Messages.t("msg.mister.crtbusy");
+        }
         MisterOutput out = new MisterOutput(settings);
         out.setAga(config.chipset() == Chipset.AGA);
         misterOutput = out;
@@ -621,16 +597,108 @@ public class Amija implements RemotePlayControl, MisterControl {
             virtualCRT.setMisterOutput(null);
         }
         if (paula != null) {
-            JavaSoundAudioOutput sound = paula.getAudioOutput();
+            AudioOutput sound = paula.getAudioOutput();
             sound.setExternalConsumer(null);
-            sound.setOutputRate(JavaSoundAudioOutput.OUTPUT_RATE);
+            sound.setOutputRate(AudioOutput.OUTPUT_RATE);
         }
         out.setAudioSource(null);
-        setFloppySoundRoute(null);
         out.stop();
         misterApplier = null;
         // The PC's controls take the machine back.
         applyPortAssignments();
+    }
+
+    // =====================================================================
+    // CRT on a second output (docs/real-crt-native-plan.md)
+
+    @Override
+    public boolean isCrtRunning() {
+        return crtOutput != null;
+    }
+
+    @Override
+    public String startCrt() {
+        if (crtOutput != null) {
+            return null;
+        }
+        if (virtualCRT == null) {
+            return Messages.t("msg.mister.nomachine");
+        }
+        if (misterOutput != null) {
+            return Messages.t("msg.crt.misterbusy");
+        }
+        String instance = config.crtValue("display");
+        if (instance == null) {
+            return Messages.t("msg.crt.nomonitor");
+        }
+        int k;
+        try {
+            k = Integer.parseInt(String.valueOf(config.crtValue("superres")));
+        } catch (NumberFormatException e) {
+            k = io.github.zolfrik.amija.display.crt.AmigaRaster.DEFAULT_SUPER_RESOLUTION;
+        }
+        boolean lace = !"false".equalsIgnoreCase(String.valueOf(config.crtValue("interlace")));
+        io.github.zolfrik.amija.display.crt.CrtOutput out =
+                new io.github.zolfrik.amija.display.crt.CrtOutput(
+                        new io.github.zolfrik.amija.display.crt.CrtOutput.Settings(
+                                instance, k, lace));
+        io.github.zolfrik.amija.display.crt.CrtOutput.Problem problem = out.start();
+        if (problem != null) {
+            String key = "msg.crt.problem." + problem.name().toLowerCase(java.util.Locale.ROOT);
+            // Where the modes are made for the session, the remedy is not to install them.
+            String session = io.github.zolfrik.amija.display.crt.CrtDisplays.system()
+                    .installsModes() ? null : Messages.tOrNull(key + ".session");
+            return session != null ? session : Messages.t(key);
+        }
+        out.setGeometry(intCrtValue("hshift"), intCrtValue("vshift"));
+        crtOutput = out;
+        virtualCRT.setCrtOutput(out);
+        if (clock != null) {
+            clock.setPacer(out.pacer());
+        }
+        return null;
+    }
+
+    private int intCrtValue(String key) {
+        try {
+            return Integer.parseInt(String.valueOf(config.crtValue(key)));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    @Override
+    public void setCrtGeometry(int hShift, int vShift) {
+        io.github.zolfrik.amija.display.crt.CrtOutput out = crtOutput;
+        if (out != null) {
+            out.setGeometry(hShift, vShift);
+        }
+    }
+
+    @Override
+    public void stopCrt() {
+        io.github.zolfrik.amija.display.crt.CrtOutput out = crtOutput;
+        if (out == null) {
+            return;
+        }
+        crtOutput = null;
+        if (clock != null) {
+            clock.setPacer(null);
+        }
+        if (virtualCRT != null) {
+            virtualCRT.setCrtOutput(null);
+        }
+        out.stop();
+    }
+
+    @Override
+    public String crtStatus() {
+        io.github.zolfrik.amija.display.crt.CrtOutput out = crtOutput;
+        if (out == null) {
+            return Messages.t("msg.crt.off");
+        }
+        String s = out.status();
+        return s.isEmpty() ? Messages.t("msg.crt.starting") : Messages.t("msg.crt.running", s);
     }
 
     @Override
@@ -679,31 +747,23 @@ public class Amija implements RemotePlayControl, MisterControl {
         if (mister == null || paula == null || !mister.audioRequested()) {
             return;
         }
-        JavaSoundAudioOutput out = paula.getAudioOutput();
+        AudioOutput out = paula.getAudioOutput();
         out.setOutputRate(MisterOutput.AUDIO_RATE.hz);
         // The drive sounds ride on the same stream, so they are heard on the MiSTer too.
         mister.setAudioSource((pcm, frames) -> {
             int real = out.render(pcm, frames);
-            FloppySound[] sounds = floppySounds.clone();
-            for (FloppySound sound : sounds) {
-                if (sound != null) {
-                    sound.mixInto(pcm, frames, MisterOutput.AUDIO_RATE.hz);
-                }
-            }
+            mixFloppySounds(pcm, frames, MisterOutput.AUDIO_RATE.hz);
             return real;
         });
         out.setExternalConsumer(mister::audioActive);
-        setFloppySoundRoute(mister::audioActive);
     }
 
-    /** Sends the drive sounds where {@code route} says, or only to the PC with {@code null}. */
-    private void setFloppySoundRoute(java.util.function.BooleanSupplier route) {
-        floppySoundRoute = route;
-        synchronized (floppySounds) {
-            for (FloppySound sound : floppySounds) {
-                if (sound != null) {
-                    sound.setExternalRoute(route);
-                }
+    /** Adds the drive sounds to a block of the stream that reaches the speakers. */
+    private void mixFloppySounds(byte[] pcm, int frames, int rate) {
+        FloppySound[] sounds = floppySounds.clone();
+        for (FloppySound sound : sounds) {
+            if (sound != null) {
+                sound.mixInto(pcm, frames, rate);
             }
         }
     }
@@ -1661,11 +1721,18 @@ public class Amija implements RemotePlayControl, MisterControl {
         // keyboard (where it would be HELP). It goes on the input component (the GL canvas
         // in OpenGL): the heavyweight canvas's key events do not bubble up to the frame.
         inputComponent.addKeyListener(new KeyAdapter() {
+            /** True between the press of Ctrl+Shift+V and the release of its V. */
+            private boolean pasteKeyDown;
+
             @Override
             public void keyPressed(KeyEvent e) {
                 if (e.getKeyCode() == KeyEvent.VK_F12) {
                     e.consume();
                     openConfig();
+                } else if (isPasteShortcut(e)) {
+                    e.consume();
+                    if (!pasteKeyDown) pasteHostClipboard();
+                    pasteKeyDown = true;
                 }
             }
 
@@ -1675,9 +1742,51 @@ public class Amija implements RemotePlayControl, MisterControl {
                 // only the key-up of HELP (F12 is mapped there) without the press.
                 if (e.getKeyCode() == KeyEvent.VK_F12) {
                     e.consume();
+                } else if (pasteKeyDown && e.getKeyCode() == KeyEvent.VK_V) {
+                    pasteKeyDown = false;
+                    e.consume();
                 }
             }
         });
+    }
+
+    /** Ctrl+Shift+V: the shortcut that pastes the host's clipboard as typing. */
+    private static boolean isPasteShortcut(KeyEvent e) {
+        return e.getKeyCode() == KeyEvent.VK_V && e.isControlDown() && e.isShiftDown()
+                && !e.isAltDown() && !e.isAltGraphDown() && !e.isMetaDown();
+    }
+
+    /**
+     * Types the text on the host's clipboard on the Amiga keyboard. A paste still in progress
+     * is stopped first. Without a keyboard on the machine (a CD32 without one, a remote play
+     * guest) there is nothing to type on and nothing happens.
+     */
+    private void pasteHostClipboard() {
+        Keyboard kb = keyboard;
+        if (kb == null) return;
+        String text;
+        try {
+            Object data = java.awt.Toolkit.getDefaultToolkit().getSystemClipboard()
+                    .getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+            text = data instanceof String str ? str : null;
+        } catch (java.awt.datatransfer.UnsupportedFlavorException | java.io.IOException
+                | IllegalStateException ex) {
+            text = null;
+        }
+        if (text == null || text.isEmpty()) return;
+        stopTextTyper();
+        AmigaKeyAdapter adapter = keyAdapter;
+        textTyper = new io.github.zolfrik.amija.input.TextTyper(kb, kb::getPendingKeyCount,
+                () -> adapter != null && adapter.holdsKeys(), text);
+        textTyper.start();
+    }
+
+    /** Stops the paste in progress, if any. */
+    private void stopTextTyper() {
+        if (textTyper != null) {
+            textTyper.stop();
+            textTyper = null;
+        }
     }
 
     // =========================================================================
@@ -1721,6 +1830,7 @@ public class Amija implements RemotePlayControl, MisterControl {
         io.github.zolfrik.amija.hardware.common.cpu.CpuModel oldCpuModel = config.cpuModel();
         RendererType oldRenderer = config.renderer();
         String oldShader = config.shader();
+        String oldRtgShader = config.rtgShader();
         // Machine parameters that take effect only at construction: if they change, the
         // emulator cold restarts by itself. It matters above all in Auto mode, where they are
         // changed not by the user but by ticking a hard disk or WHDLoad: expecting the user
@@ -1733,11 +1843,15 @@ public class Amija implements RemotePlayControl, MisterControl {
         boolean oldAuto = config.autoEnabled();
         String oldCdImage = String.valueOf(config.cdImage());
         String oldCdRoms = cdMachineRoms();
+        boolean oldCdrom = config.cdromEnabled();
+        int oldRtg = config.rtgVramKb();
+        String oldCdromImage = config.cdromImage();
 
         rewindSession = openRewindSession();
         ConfigDialog.Result result = ConfigDialog.show(frame, config,
                 this::takeScreenshotFile, this::updateShaderParam,
-                this::saveState, this::loadState, this, this, activeHardware, rewindSession,
+                this::saveState, this::loadState, this, this, this, activeHardware,
+                rewindSession,
                 serialPort);
         RewindSession rewind = rewindSession;
         rewindSession = null;
@@ -1780,7 +1894,12 @@ public class Amija implements RemotePlayControl, MisterControl {
                 // A disc in or out of the CD drive changes the machine itself (CD32, CDTV or
                 // neither); so do the ROMs and the keyboard of a CD32 or a CDTV.
                 boolean cdChanged = !oldCdImage.equals(String.valueOf(config.cdImage()))
-                        || (config.cdMachine() && !oldCdRoms.equals(cdMachineRoms()));
+                        || (config.cdMachine() && !oldCdRoms.equals(cdMachineRoms()))
+                        || oldCdrom != config.cdromEnabled()
+                        || oldRtg != config.rtgVramKb();
+                // The disc of a floppy machine's CD-ROM drive changes with the machine running.
+                boolean cdromDiscChanged = hasCdromDrive() && config.cdromEnabled()
+                        && !java.util.Objects.equals(oldCdromImage, config.cdromImage());
                 boolean needsColdRestart = windowChanged || cdChanged
                         || (!deferHardware
                             && (oldChipset != config.chipset()
@@ -1815,8 +1934,9 @@ public class Amija implements RemotePlayControl, MisterControl {
                         recreateGuestDisplay();
                         displayRecreated = true;
                     } else if (config.renderer() == RendererType.OPENGL
-                            && !oldShader.equals(config.shader())) {
-                        display.setShaderPreset(resolveShaderPath(config.shader()));
+                            && (!oldShader.equals(config.shader())
+                                || !oldRtgShader.equals(config.rtgShader()))) {
+                        applyShaders();
                     }
                 } else if (needsColdRestart) {
                     // No JVM relaunch: scaling is applied by AmigaDisplay, not by
@@ -1828,11 +1948,16 @@ public class Amija implements RemotePlayControl, MisterControl {
                     // No cold restart: if only the shader changed (OpenGL renderer), apply it
                     // live to the GL surface.
                     if (config.renderer() == RendererType.OPENGL
-                            && !oldShader.equals(config.shader())) {
-                        display.setShaderPreset(resolveShaderPath(config.shader()));
+                            && (!oldShader.equals(config.shader())
+                                || !oldRtgShader.equals(config.rtgShader()))) {
+                        applyShaders();
                     }
                     if (rewindPending) applyRewind(rewind);
                     if (rewindHistory != null) rewindHistory.setSeconds(config.rewindSeconds());
+                    if (cdromDiscChanged && !changeCdromDisc(config.cdromImage())) {
+                        config.setCdromImage(oldCdromImage);
+                        saveConfig();
+                    }
                     if (wasRunning) {
                         clock.resume();
                         applyFloppyChanges(oldDisks, oldEnabled, oldReadOnly, -1, deferHardware);
@@ -1894,6 +2019,10 @@ public class Amija implements RemotePlayControl, MisterControl {
                 return;   // nothing else: the machine is either absent or just started
             }
             case CANCEL -> resumeOrStart();
+            case PASTE_TEXT -> {
+                resumeOrStart();
+                pasteHostClipboard();
+            }
             case QUIT -> { System.exit(0); return; } // the shutdown hook switches the machine off
         }
         if (remotePlayHost != null) remotePlayHost.notifyPaused(false);
@@ -2282,7 +2411,6 @@ public class Amija implements RemotePlayControl, MisterControl {
 
             if (sound == null) {
                 sound = new FloppySound(true, gainDb);
-                sound.setExternalRoute(floppySoundRoute);
                 floppySounds[index] = sound;
             } else if (sound.getGainDb() != gainDb) {
                 sound.setGainDb(gainDb);
@@ -2336,7 +2464,6 @@ public class Amija implements RemotePlayControl, MisterControl {
             // inherited, so amiga.properties (already saved) is the same.
             command.add("-D" + AppHome.PROPERTY + "=" + AppHome.home());
             command.add("--enable-native-access=ALL-UNNAMED");
-            command.addAll(Arrays.asList(JIT_OPTIONS));
             command.add("-cp");
             command.add(System.getProperty("java.class.path"));
             command.add(Amija.class.getName());
@@ -2415,7 +2542,7 @@ public class Amija implements RemotePlayControl, MisterControl {
         frame = display.getFrame();
         inputComponent = display.getInputComponent();
         display.setDiskDropListener(this::rememberDroppedDisk);
-        display.setShaderPreset(resolveShaderPath(config.shader()));
+        applyShaders();
         installConfigHotkey();
     }
 
@@ -2426,6 +2553,23 @@ public class Amija implements RemotePlayControl, MisterControl {
      */
     private static java.nio.file.Path resolveShaderPath(String name) {
         return io.github.zolfrik.amija.display.render.gl.ShaderCatalog.resolve(name);
+    }
+
+    /**
+     * Hands the display the shader of the chipset's picture and the graphics board's. A
+     * board preset that does not resolve counts as {@code same}, like an unknown value.
+     */
+    private void applyShaders() {
+        display.setShaderPreset(resolveShaderPath(config.shader()));
+        String rtg = config.rtgShader();
+        if (AmigaConfig.RTG_SHADER_SAME.equals(rtg)) {
+            display.setRtgShaderPreset(true, null);
+        } else if (io.github.zolfrik.amija.display.render.gl.ShaderCatalog.NONE.equals(rtg)) {
+            display.setRtgShaderPreset(false, null);
+        } else {
+            java.nio.file.Path p = resolveShaderPath(rtg);
+            display.setRtgShaderPreset(p == null, p);
+        }
     }
 
     /**
@@ -2523,6 +2667,11 @@ public class Amija implements RemotePlayControl, MisterControl {
     private RewindSession openRewindSession() {
         if (guestMode || remotePlayHost != null || rewindHistory == null || clock == null
                 || agnus == null) {
+            return null;
+        }
+        // A host folder the Amiga writes to: rewinding the machine cannot take back what it
+        // wrote on the host, so there is no rewind while one is mounted.
+        if (bridge != null && bridge.hasWritableVolume()) {
             return null;
         }
         // The history is read and the machine possibly restored: nobody may be emulating.
@@ -2865,6 +3014,8 @@ public class Amija implements RemotePlayControl, MisterControl {
             final boolean a570 = config.a570Machine();
             AbstractDenise denise = aga ? new AgaDenise() : ecs && !cdtv ? new EcsDenise() : new OcsDenise();
             paula = new Paula();
+            paula.getAudioOutput().setPlayer(new JavaSoundPlayer(paula.getAudioOutput()));
+            paula.getAudioOutput().setHostMix(this::mixFloppySounds);
             attachMisterAudio();
             paula.startAudioOutput();
 
@@ -2893,8 +3044,9 @@ public class Amija implements RemotePlayControl, MisterControl {
                     ? new EcsAgnus(processor, gary, chipRam, slowRam, kickstart, paula, denise, ciaA, ciaB, videoMode)
                     : new OcsAgnus(processor, gary, chipRam, slowRam, kickstart, paula, denise, ciaA, ciaB, videoMode);
 
-            // CD32: Akiko, the extended ROM, the NVRAM and the disc. It has no floppy drive, no
-            // hard disk and no expansion.
+            // CD32: Akiko, the extended ROM, the NVRAM and the disc. It has no floppy drive and
+            // no hard disk; its only expansion is the Fast RAM chosen in Expert, or named for the
+            // disc by the game database in Auto.
             final boolean cd32 = config.cd32Machine();
             if (cd32) installCd32(agnus);
             // CDTV: the DMAC, the extended ROM, the battery-backed RAM and the disc. No floppy
@@ -2908,6 +3060,14 @@ public class Amija implements RemotePlayControl, MisterControl {
             // CPU reset.
             agnus.setFastRam(new FastRam(config.fastRamKb() * 1024));
 
+            // RTG graphics board: video memory and registers, two more Zorro II boards. It
+            // fits next to the Fast RAM: a configuration where it does not is refused before
+            // the machine is built (HardwareRules.Conflict.ZORRO_SPACE).
+            int vramKb = config.rtgVramKb();
+            if (vramKb > 0) {
+                agnus.setRtgBoard(new io.github.zolfrik.amija.hardware.custom.RtgBoard(vramKb));
+            }
+
             // Immediate blit: completes every blit at once (not cycle-exact). Only from
             // amiga.properties (blitter.immediate), default false, not from F12.
             agnus.getBlitter().setImmediateMode(config.blitterImmediate());
@@ -2916,6 +3076,15 @@ public class Amija implements RemotePlayControl, MisterControl {
             // II controller with a boot ROM. The DH partitions are numbered across the units.
             // Must be connected BEFORE the CPU reset.
             if (!cd32 && !cdtv) setupHardDisks(agnus);
+
+            // With the graphics board, the monitor file Picasso96 needs is put on the volumes
+            // that have Picasso96 and lack it: now and at every reset of the Amiga, so a
+            // reboot after installing Picasso96 already finds the board.
+            io.github.zolfrik.amija.hardware.custom.RtgBoard rtgBoard = agnus.getRtgBoard();
+            if (rtgBoard != null && !cd32 && !cdtv && config.rtgMonitorInstall()) {
+                installRtgMonitors();
+                rtgBoard.setResetHook(this::installRtgMonitors);
+            }
 
             virtualCRT = new VirtualCRT(agnus, denise, display);
             // The remote play session survives the machine's restarts: the guest just sees
@@ -2927,6 +3096,9 @@ public class Amija implements RemotePlayControl, MisterControl {
             if (misterOutput != null) {
                 misterOutput.setAga(chipset == Chipset.AGA);
                 virtualCRT.setMisterOutput(misterOutput);
+            }
+            if (crtOutput != null) {
+                virtualCRT.setCrtOutput(crtOutput);
             }
 
             // A CD32 may have no keyboard: then nothing talks to CIA-A's serial port and the
@@ -2996,6 +3168,9 @@ public class Amija implements RemotePlayControl, MisterControl {
                         ? io.github.zolfrik.amija.media.CdImage.Console.CD32
                         : io.github.zolfrik.amija.media.CdImage.Console.CDTV;
                 display.setCdDrive(p -> cdDriveTakes(p, console), this::insertCdDisc);
+            } else if (hasCdromDrive()) {
+                display.setCdDrive(io.github.zolfrik.amija.media.CdImage::isDisc,
+                        this::insertCdromDisc);
             } else {
                 display.setCdDrive(null, null);
             }
@@ -3009,7 +3184,10 @@ public class Amija implements RemotePlayControl, MisterControl {
             display.setHdLedSources(hdLedSources.toArray(new java.util.function.BooleanSupplier[0]));
             final io.github.zolfrik.amija.hardware.custom.Akiko akiko = cd32 ? agnus.akiko() : null;
             final io.github.zolfrik.amija.hardware.custom.CdtvDmac dmac = cdtv ? agnus.cdtvDmac() : null;
-            display.setCdLedSource(akiko != null ? akiko::ledLit : dmac != null ? dmac::ledLit : null);
+            final io.github.zolfrik.amija.hardware.custom.AmijaBridge cdrom =
+                    hasCdromDrive() ? bridge : null;
+            display.setCdLedSource(akiko != null ? akiko::ledLit : dmac != null ? dmac::ledLit
+                    : cdrom != null ? cdrom::cdLedLit : null);
             attachRemotePlayLed();
             attachMisterLed();
             display.setStatusLedsEnabled(config.ledsVisible());
@@ -3029,7 +3207,8 @@ public class Amija implements RemotePlayControl, MisterControl {
                 driver = eventBus.driver(eventCpu);
             }
             clock = new MasterClock(agnus, videoMode, virtualCRT, driver);
-            clock.setPacer(misterOutput);
+            clock.setPacer(misterOutput != null ? misterOutput
+                    : crtOutput != null ? crtOutput.pacer() : null);
             // The serial port: a loopback plug goes in now. A null modem cable, at either end,
             // is only ever started by the user from the popup, never at boot.
             serialPort.configure(config.serialDelayMs(),
@@ -3082,10 +3261,26 @@ public class Amija implements RemotePlayControl, MisterControl {
     }
 
     /**
-     * Builds the hard disk controllers from the configured units (master/slave) and connects
-     * them to {@link AbstractAgnus}. Every valid {@code .hdf} file produces a controller; the
-     * partitions are numbered across the units (DH0, DH1, ...).
+     * Builds the hard disk controllers from the configured units and connects them to
+     * {@link AbstractAgnus}. Every valid {@code .hdf} file produces a controller; the units
+     * holding a host folder go to the bridge board. DH numbers run across the units in order,
+     * the partitions of an image and the folders alike (DH0, DH1, ...).
      */
+    /** The graphics board's monitor file on every writable volume with Picasso96 and without it. */
+    private void installRtgMonitors() {
+        for (HardFile hf : hardFiles) {
+            io.github.zolfrik.amija.memory.RtgMonitorInstaller.install(hf);
+        }
+        for (int unit = 0; unit < AmigaConfig.HD_SLOTS; unit++) {
+            String folder = config.hostFolder(unit);
+            if (folder == null || config.hdReadOnly(unit)) continue;
+            java.nio.file.Path dir = java.nio.file.Paths.get(folder);
+            if (java.nio.file.Files.isDirectory(dir)) {
+                io.github.zolfrik.amija.memory.RtgMonitorInstaller.install(dir);
+            }
+        }
+    }
+
     private void setupHardDisks(AbstractAgnus agnus) {
         java.util.List<HdController> controllers = new java.util.ArrayList<>();
         int partitionBase = 0;
@@ -3135,24 +3330,49 @@ public class Amija implements RemotePlayControl, MisterControl {
             }
         }
 
-        for (int unit = 0; unit < AmigaConfig.HD_UNITS.length; unit++) {
-            if (!config.hdEnabled(unit)) continue;
+        // The units in order, images and host folders alike: a folder without a device name of
+        // its own takes the next DHn where it stands, so DH numbers follow the unit order.
+        java.util.Map<Integer, String> folderDevices = new java.util.LinkedHashMap<>();
+        int folderVolumes = 0;
+        for (int unit = 0; unit < AmigaConfig.HD_SLOTS; unit++) {
+            String folder = config.hostFolder(unit);
+            if (folder != null) {
+                if (!java.nio.file.Files.isDirectory(java.nio.file.Paths.get(folder))) {
+                    System.err.println("[HOSTFS] Folder not found, not mounted: " + folder);
+                    continue;
+                }
+                String device = config.hostFolderDevice(unit);
+                folderDevices.put(unit, device.isEmpty() ? "DH" + (partitionBase++) : device);
+                // The folders are the bridge's first volumes, in unit order.
+                int volume = folderVolumes++;
+                hdLedSources.add(() -> {
+                    var b = bridge;
+                    return b != null && b.volumeLedLit(volume);
+                });
+                continue;
+            }
             String diskPath = config.hdDisk(unit);
             if (diskPath == null) continue;
             try {
                 HardFile hf = HardFile.load(diskPath, config.hdReadOnly(unit));
+                int bootPri = config.hdBootPriority(unit);
+                if (bootPri == AmigaConfig.NO_BOOT) {
+                    hf.setBootable(false);
+                } else {
+                    hf.setUnpartitionedBootPriority(bootPri);
+                }
                 hardFiles.add(hf);
                 HdController hd = new HdController(controllers.size(), hf, partitionBase,
                         () -> { FloppyDrive d = agnus.getDf0(); return d != null && d.isDiskInserted(); });
                 controllers.add(hd);
-                hdLedSources.add(hd::ledActive); // master (unit 0) first, slave (unit 1) after
+                hdLedSources.add(hd::ledActive); // in unit order
                 partitionBase += hf.numPartitions();
-                System.out.println("[HDF] " + AmigaConfig.HD_UNITS[unit] + ": mounted " + diskPath
+                System.out.println("[HDF] unit " + unit + ": mounted " + diskPath
                         + " (" + hf.numPartitions() + " part., "
                         + hf.cylinders() + "/" + hf.heads() + "/" + hf.sectors() + " C/H/S"
                         + (hf.readOnly() ? ", read-only" : "") + ")");
             } catch (IOException ioe) {
-                System.err.println("[HDF] Cannot mount hard disk " + AmigaConfig.HD_UNITS[unit]
+                System.err.println("[HDF] Cannot mount hard disk unit " + unit
                         + " (" + diskPath + "): " + ioe.getMessage());
             }
         }
@@ -3175,7 +3395,125 @@ public class Amija implements RemotePlayControl, MisterControl {
             }
         }
         agnus.setHdControllers(controllers);
+        setupBridge(agnus, folderDevices);
     }
+
+    /**
+     * Builds the AmiJa bridge board for the host folders and the CD-ROM drive, if any is
+     * configured. {@code folderDevices} maps each folder unit to its device name, in unit
+     * order; the CD-ROM drive is CD0:.
+     */
+    private void setupBridge(AbstractAgnus agnus, java.util.Map<Integer, String> folderDevices) {
+        java.util.List<io.github.zolfrik.amija.hardware.custom.AmijaBridge.Volume> volumes =
+                new java.util.ArrayList<>();
+        for (var unitDevice : folderDevices.entrySet()) {
+            int i = unitDevice.getKey();
+            java.nio.file.Path dir = java.nio.file.Paths.get(config.hostFolder(i));
+            String device = unitDevice.getValue();
+            boolean ro = config.hdReadOnly(i);
+            var src = new io.github.zolfrik.amija.hostfs.HostFolderSource(dir, ro,
+                    config.hostFolderVolume(i));
+            volumes.add(new io.github.zolfrik.amija.hardware.custom.AmijaBridge.Volume(src, device,
+                    config.hdBootPriority(i)));
+            System.out.println("[HOSTFS] " + device + ": " + dir + " as " + src.volumeName()
+                    + (ro ? " (read-only)" : ""));
+        }
+        if (config.cdromEnabled()) {
+            String cd = config.cdromImage();
+            io.github.zolfrik.amija.hostfs.FsSource iso = null;
+            if (cd != null) {
+                try {
+                    iso = openCdVolume(cd);
+                    System.out.println("[CDROM] CD0: " + cd + " as " + iso.volumeName());
+                } catch (IOException e) {
+                    if (isAudioDisc(cd)) {
+                        System.out.println("[CDROM] CD0: " + cd + " (audio CD)");
+                    } else {
+                        System.err.println("[CDROM] Cannot mount " + cd + ": " + e.getMessage());
+                        cd = null;
+                    }
+                }
+            }
+            volumes.add(new io.github.zolfrik.amija.hardware.custom.AmijaBridge.Volume(iso, "CD0",
+                    AmigaConfig.NO_BOOT, true, cd));
+        }
+        if (volumes.isEmpty()) {
+            agnus.setBridge(null);
+            return;
+        }
+        bridge = new io.github.zolfrik.amija.hardware.custom.AmijaBridge(volumes);
+        bridge.setMediaOpener(this::openCdVolume);
+        bridge.setDiscOpener(p -> io.github.zolfrik.amija.media.CdImage.open(java.nio.file.Paths.get(p)));
+        agnus.setBridge(bridge);
+    }
+
+    /** True when the image at {@code path} is a CD holding at least one audio track. */
+    private static boolean isAudioDisc(String path) {
+        try (io.github.zolfrik.amija.media.CdImage image =
+                     io.github.zolfrik.amija.media.CdImage.open(java.nio.file.Paths.get(path))) {
+            return image.tracks().stream().anyMatch(t -> !t.isData());
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** A CD image as an AmigaDOS volume. */
+    private io.github.zolfrik.amija.hostfs.FsSource openCdVolume(String path) throws IOException {
+        try {
+            return io.github.zolfrik.amija.hostfs.IsoSource.open(java.nio.file.Paths.get(path));
+        } catch (io.github.zolfrik.amija.hostfs.FsException e) {
+            throw new IOException("not an ISO 9660 disc (" + e.getMessage() + ")", e);
+        }
+    }
+
+    /** True when the running floppy machine has a CD-ROM drive. */
+    private boolean hasCdromDrive() {
+        return bridge != null && bridge.removableIndex() >= 0;
+    }
+
+    /**
+     * Changes the disc in the CD-ROM drive of a floppy machine while it runs ({@code path}
+     * null: eject). Unlike a CD32 or a CDTV, nothing restarts: the Amiga sees the disc
+     * change as on a real drive. Returns false, after telling the user, when the image
+     * cannot be read.
+     */
+    private boolean changeCdromDisc(String path) {
+        if (!hasCdromDrive()) return false;
+        io.github.zolfrik.amija.hostfs.FsSource medium = null;
+        if (path != null) {
+            try {
+                medium = openCdVolume(path);
+            } catch (IOException e) {
+                if (!isAudioDisc(path)) {
+                    System.err.println("[CDROM] Cannot mount " + path + ": " + e.getMessage());
+                    JOptionPane.showMessageDialog(frame, Messages.t("cdrom.unreadable", path,
+                            e.getMessage()), Messages.t("app.title"), JOptionPane.WARNING_MESSAGE);
+                    return false;
+                }
+            }
+        }
+        // The board's state belongs to the emulation thread: it must be standing still.
+        boolean wasPaused = clock == null || clock.isPaused();
+        if (clock != null) clock.pauseAndWait(500);
+        try {
+            bridge.changeMedia(bridge.removableIndex(), path, medium);
+        } finally {
+            if (!wasPaused) clock.resume();
+        }
+        System.out.println("[CDROM] CD0: " + (path == null ? "ejected" : path));
+        return true;
+    }
+
+    /** A CD image dropped on the window of a floppy machine with a CD-ROM drive. */
+    private void insertCdromDisc(String path) {
+        if (changeCdromDisc(path)) {
+            config.setCdromImage(path);
+            saveConfig();
+        }
+    }
+
+    /** The bridge board of the running machine, or null. */
+    private io.github.zolfrik.amija.hardware.custom.AmijaBridge bridge;
 
     /** The disc in the CD32's drive, open while the machine runs. */
     private io.github.zolfrik.amija.media.CdImage cdImage;
@@ -3306,11 +3644,16 @@ public class Amija implements RemotePlayControl, MisterControl {
             hf.close();
         }
         hardFiles.clear();
+        if (bridge != null) {
+            bridge.close();
+            bridge = null;
+        }
         // The LED sources point at the controllers of this machine. A machine built without
         // hard disks (a CD32) never calls setupHardDisks, so they must go here, or the next
         // display keeps showing the activity of controllers that no longer exist.
         hdLedSources.clear();
         detachInputAdapters();
+        stopTextTyper();
         gamePort1 = null;
         gamePort2 = null;
         keyboard = null;
@@ -3334,8 +3677,8 @@ public class Amija implements RemotePlayControl, MisterControl {
             if (config.driveEnabled(i)) floppies++;
         }
         java.util.List<String> hds = new java.util.ArrayList<>();
-        for (int u = 0; u < AmigaConfig.HD_UNITS.length; u++) {
-            if (config.hdEnabled(u)) hds.add(norm(config.hdDisk(u)));
+        for (int u = 0; u < AmigaConfig.HD_SLOTS; u++) {
+            if (config.hdDisk(u) != null) hds.add(norm(config.hdDisk(u)));
         }
         String whd = config.whdloadEnabled() ? norm(config.whdloadFile()) : "";
         String cd = config.cdMachine() && config.cdImage() != null ? norm(config.cdImage()) : "";

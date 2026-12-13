@@ -449,6 +449,24 @@ public final class CdImage implements Closeable {
         return true;
     }
 
+    /**
+     * The 2048 bytes of user data of sector {@code lsn} of a data track (Mode 1, or Mode 2
+     * Form 1 in a raw track). {@code false} for an audio track, past the lead-out or when the
+     * file cannot be read.
+     */
+    public boolean readUserData(int lsn, byte[] out, int at) throws IOException {
+        int[] rel = new int[1];
+        Track t = findTrack(lsn, rel);
+        if (t == null || t.source == null || !t.isData()) return false;
+        long pos = t.offset + (long) rel[0] * t.size;
+        if (t.size == 2048) return t.source.read(pos, out, at, 2048) == 2048;
+        if (t.size != 2352) return false;
+        byte[] raw = new byte[2352];
+        if (t.source.read(pos, raw, 0, 2352) != 2352) return false;
+        System.arraycopy(raw, raw[15] == 2 ? 24 : 16, out, at, 2048);
+        return true;
+    }
+
     @Override
     public void close() throws IOException {
         for (TrackSource s : sources) s.close();
@@ -517,6 +535,20 @@ public final class CdImage implements Closeable {
     }
 
     /**
+     * The volume identifier of the first data track's ISO 9660 file system, trimmed;
+     * {@code null} when there is no such file system.
+     */
+    public String volumeId() {
+        Track data = firstDataTrack();
+        if (data == null) return null;
+        byte[] sector = new byte[2048];
+        if (!readUser(data.address + 16, sector)) return null;
+        if (sector[0] != 1 || sector[1] != 'C' || sector[2] != 'D' || sector[3] != '0') return null;
+        String id = new String(sector, 40, 32, java.nio.charset.StandardCharsets.ISO_8859_1);
+        return id.replace('\0', ' ').trim();
+    }
+
+    /**
      * The names of the files in the root directory of the first data track (ISO 9660),
      * upper case and without their version; empty when there is no such file system.
      */
@@ -546,6 +578,33 @@ public final class CdImage implements Closeable {
             }
         }
         return out;
+    }
+
+    /**
+     * The 2048 user bytes of sector {@code lba} of the first data track, counted from the
+     * start of that track (the addressing of its ISO 9660 file system), into {@code out} at
+     * {@code at}. {@code false} when there is no data track or the sector is past its end.
+     */
+    public boolean readDataSector(int lba, byte[] out, int at) {
+        Track data = firstDataTrack();
+        if (data == null || lba < 0 || data.source == null) return false;
+        int rel = lba + data.index1;
+        try {
+            if (data.size == 2048) {
+                long pos = data.offset + (long) rel * 2048;
+                return data.source.read(pos, out, at, 2048) == 2048;
+            }
+            if (data.size == 2352) {
+                byte[] raw = new byte[2352];
+                long pos = data.offset + (long) rel * 2352;
+                if (data.source.read(pos, raw, 0, 2352) != 2352) return false;
+                System.arraycopy(raw, raw[15] == 2 ? 24 : 16, out, at, 2048);
+                return true;
+            }
+        } catch (IOException e) {
+            return false;
+        }
+        return false;
     }
 
     private Track firstDataTrack() {

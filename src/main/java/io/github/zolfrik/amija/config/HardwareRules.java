@@ -130,12 +130,17 @@ public final class HardwareRules {
         /** The Kickstart needs a processor AmiJa does not emulate (A3000/A4000 ROMs). */
         ROM_UNSUPPORTED,
         /** A hard disk or WHDLoad is mounted and the Kickstart cannot boot it. */
-        HARD_DISK_NEEDS_KS2
+        HARD_DISK_NEEDS_KS2,
+        /** Fast RAM and the graphics board's video memory exceed the 8 MB Zorro II space. */
+        ZORRO_SPACE
     }
+
+    /** Kilobytes of the Zorro II expansion space, shared by Fast RAM and video memory. */
+    public static final int ZORRO_II_KB = 8192;
 
     /** The smallest processor of the given family that meets the requirement. */
     public static CpuModel satisfying(CpuRequirement req, CpuModel cpu) {
-        return req == CpuRequirement.M68020 && cpu != CpuModel.M68020 ? CpuModel.M68020 : cpu;
+        return req == CpuRequirement.M68020 && !cpu.isAtLeast68020() ? CpuModel.M68020 : cpu;
     }
 
     /**
@@ -147,7 +152,7 @@ public final class HardwareRules {
         List<Conflict> out = new ArrayList<>();
         if (rom.cpu() == CpuRequirement.UNSUPPORTED) {
             out.add(Conflict.ROM_UNSUPPORTED);
-        } else if (rom.cpu() == CpuRequirement.M68020 && cpu != CpuModel.M68020) {
+        } else if (rom.cpu() == CpuRequirement.M68020 && !cpu.isAtLeast68020()) {
             out.add(Conflict.CPU_TOO_OLD);
         }
         if (hardDisks && !rom.bootsHardDisks()) out.add(Conflict.HARD_DISK_NEEDS_KS2);
@@ -173,6 +178,7 @@ public final class HardwareRules {
                 case ROM_UNSUPPORTED -> Messages.t("hw.conflict.unsupported", name);
                 case HARD_DISK_NEEDS_KS2 -> Messages.t(autoMode
                         ? "hw.conflict.harddisk.auto" : "hw.conflict.harddisk", name);
+                case ZORRO_SPACE -> Messages.t("hw.conflict.zorro");
             });
         }
         if (atBoot) sb.append("\n\n").append(Messages.t("hw.conflict.f12"));

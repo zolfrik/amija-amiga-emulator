@@ -282,15 +282,24 @@ public final class Akiko {
     }
 
     /**
-     * Runs every colour clock: the player changes buffer, and with it the drive refills,
-     * reports its status and queues subchannel frames, in the colour clock {@code cck} that
-     * holds that instant.
+     * Runs in the colour clock {@link #nextTickCck} says: the player changes
+     * buffer, and with it the drive refills, reports its status and queues subchannel frames,
+     * in the colour clock {@code cck} that holds that instant.
      */
     public void tick(long cck) {
         if (player != null) {
             long next = player.nextEventUnits();
             if (next < (cck + 1) * CddaPlayer.UNITS_PER_CCK) player.advanceTo(next);
         }
+    }
+
+    /**
+     * The colour clock in which {@link #tick} next has something to do, {@link Long#MAX_VALUE}
+     * for none. It comes nearer only with an access to the registers or with {@link #hsync}.
+     */
+    public long nextTickCck() {
+        final long next = player == null ? Long.MAX_VALUE : player.nextEventUnits();
+        return next == Long.MAX_VALUE ? next : next / CddaPlayer.UNITS_PER_CCK;
     }
 
     /** Plays the drive's audio up to the present instant. */

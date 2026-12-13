@@ -155,6 +155,7 @@ public final class MachineSnapshot {
     /** Takes the state of the machine, replacing the one held. */
     public void capture() {
         SaveStateManager.advanceToBoundary(agnus, cpu, eventBus, limiter);
+        agnus.beforeStateSaved();
         if (denise != null) denise.syncRendering();
         try {
             for (MethodHandle h : scalarGet) h.invokeExact(intValue, fpValue, enumValue);

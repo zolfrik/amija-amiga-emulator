@@ -21,7 +21,7 @@
 package io.github.zolfrik.amija.hardware.common.cpu.m68k;
 
 /**
- * The decode table of the 68EC020: one handler per opcode, and for every opcode the data the
+ * The decode tables of the 68EC020 and the 68030: one handler per opcode, and for every opcode the data the
  * predecoder of the instruction queue uses (length, position of the index extension words,
  * whether the instruction is a branch that stops the prefetch).
  *
@@ -38,6 +38,12 @@ final class Decoder020 {
     static final byte[] DISP0 = new byte[65536];
     static final byte[] DISP1 = new byte[65536];
     static final byte[] BRANCH = new byte[65536];
+    /**
+     * The 68030's table: the 68020's plus the MMU instructions ({@code $F000-$F039}), whose
+     * length the predecoder does not know.
+     */
+    static final Op020[] OPS030 = new Op020[65536];
+    static final byte[] LENGTH030 = new byte[65536];
 
     // Effective address codes: 0 Dn, 1 An, 2 (An), 3 (An)+, 4 -(An), 5 (d16,An), 6 (d8,An,Xn),
     // 7 abs.W, 8 abs.L, 9 (d16,PC), 10 (d8,PC,Xn), 11 #imm.
@@ -71,6 +77,14 @@ final class Decoder020 {
             LENGTH[op] = (byte) len;
             DISP0[op] = (byte) (nr8 > 0 ? len - r8[0] + 2 : 0);
             DISP1[op] = (byte) (nr8 > 1 ? len - r8[1] + 2 : 0);
+        }
+        System.arraycopy(OPS, 0, OPS030, 0, 65536);
+        System.arraycopy(LENGTH, 0, LENGTH030, 0, 65536);
+        for (int op = 0xF000; op <= 0xF03F; op++) {
+            final int mode = (op >> 3) & 7;
+            if (mode == 7 && (op & 7) > 1) continue;
+            OPS030[op] = OpsFlow020::mmu030;
+            LENGTH030[op] = -1;
         }
     }
 

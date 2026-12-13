@@ -1565,7 +1565,7 @@ public abstract class AbstractDenise {
      * colour index.
      *
      * <p>Used by the right-border wrap cell - see
-     * {@code VirtualCRT.saveRegressionScreenshot}. {@code bBuffer} holds the border mask of
+     * {@code VirtualCRT.regressionCrop}. {@code bBuffer} holds the border mask of
      * the line {@link #hsyncHandler(int)} has just closed, so it must be read before the
      * next line recomputes it.
      *

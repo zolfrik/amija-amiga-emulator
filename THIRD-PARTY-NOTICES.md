@@ -96,7 +96,9 @@ GPL-3.0 and must never be redistributed, modified or repackaged.
 
 All other resources — `icons/`, `messages*.properties`, `version.properties`,
 `gamedb/exceptions.txt` (the per-game settings of automatic mode, written for
-AmiJa) — are project material under GPL-3.0-or-later. The drive sounds in `floppysounds/`
+AmiJa), `bridge/bridge.rom` and `rtg/rtgcard.rom` (boot ROMs of the virtual
+boards, sources in `rom/bridge/` and `rom/rtg/`) — are project material under
+GPL-3.0-or-later. The drive sounds in `floppysounds/`
 are also project material: they are synthesised, not recorded
 (see `floppysounds/readme.txt`).
 
@@ -111,6 +113,8 @@ disabled when they are absent.
 |---|---|---|
 | Kickstart ROMs, CD32 and CDTV extended ROMs | Cloanto / Amiga Corporation | User-supplied (available with [Amiga Forever](https://www.amigaforever.com/)) |
 | ADF / IPF / HDF disk images, CD32 and CDTV discs | Respective publishers | User-supplied |
+| AmigaOS disks and CDs | Cloanto / Amiga Corporation / Hyperion | User-supplied |
+| Picasso96 | Tobias Abt, Alexander Kneer / Individual Computers | User-supplied; AmiJa includes only its own board driver |
 | `whdload/WHDLoad_files/C`, `S` | Bert Jahn | Freeware; downloadable (§5) |
 | `whdload/WHDLoad_files/Devs/Kickstarts/*.RTB` | SinSoft / Pavel Troller (SoftKick) | Redistributable as an intact archive only; downloadable (§5) |
 | `whdload/WHDLoad_files/Devs/Kickstarts/kick*` | Cloanto / Amiga Corporation | User-supplied |

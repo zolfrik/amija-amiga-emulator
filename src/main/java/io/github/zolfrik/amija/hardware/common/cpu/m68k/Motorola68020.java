@@ -27,7 +27,8 @@ import io.github.zolfrik.amija.hardware.common.cpu.event.EventCpu;
 import io.github.zolfrik.amija.hardware.common.cpu.event.TimeBase;
 
 /**
- * The Motorola 68EC020 of the Amiga 1200, event-driven.
+ * The Motorola 68EC020 of the Amiga 1200 and the 68030 (with 24-bit addressing and no
+ * MMU translation), event-driven.
  *
  * <p>Every instruction runs as straight-line code ({@link Op020}, one handler per opcode from
  * {@link Decoder020}) and calls the {@link CpuBus} for each access; the bus brings the rest of
@@ -46,14 +47,42 @@ import io.github.zolfrik.amija.hardware.common.cpu.event.TimeBase;
  *       instructions.</li>
  * </ol>
  *
+ * <p><b>The 68030</b> runs the same instructions with the same timing; it differs in its
+ * caches (a 16-line instruction cache of four long words per line, filled in bursts from
+ * 32-bit memory, and a data cache of the same shape), in the queue (no extra time between two
+ * opcode fetches, the holding register dropped at every refill), in its cache control
+ * register, in the MMU instructions (the registers are kept, no address is translated) and in
+ * its clock, eight clocks per colour clock.
+ *
  * <p>All the state is primitive fields and primitive arrays, so the reflective save state
  * captures it; between two calls of {@link #runUntil(long)} the processor is always at an
  * instruction boundary.
  */
 public final class Motorola68020 implements EventCpu {
 
-    /** One processor clock at 14 MHz, in bus time units. */
-    static final int CLK = TimeBase.CLOCK_14MHZ;
+    /** A 68030 rather than a 68020. */
+    final boolean m68030;
+    /** One processor clock, in bus time units. */
+    final int clk;
+    /** The decode table of this model, and the instruction lengths its predecoder reads. */
+    private final Op020[] ops;
+    private final byte[] lengths;
+
+    /** A 68EC020 at four clocks per colour clock. */
+    public Motorola68020() {
+        this(CpuModel.M68020);
+    }
+
+    /** A 68020 at four clocks per colour clock, or a 68030 at eight. */
+    public Motorola68020(CpuModel model) {
+        if (model != CpuModel.M68020 && model != CpuModel.M68030) {
+            throw new IllegalArgumentException("not a 68020 or 68030: " + model);
+        }
+        this.m68030 = model == CpuModel.M68030;
+        this.clk = m68030 ? TimeBase.CLOCK_28MHZ : TimeBase.CLOCK_14MHZ;
+        this.ops = m68030 ? Decoder020.OPS030 : Decoder020.OPS;
+        this.lengths = m68030 ? Decoder020.LENGTH030 : Decoder020.LENGTH;
+    }
 
     // ---------------------------------------------------------------------------------------
     // Programmer's model
@@ -89,6 +118,30 @@ public final class Motorola68020 implements EventCpu {
     final int[] cacheData = new int[64];
     final boolean[] cacheValid = new boolean[64];
     int pipelinePos, pipelineR8a = -1, pipelineR8b = -1, pipelineStop;
+    /** 68030: false after a failed instruction fetch, until the queue is refilled. */
+    boolean holdValid = true;
+
+    // ---------------------------------------------------------------------------------------
+    // 68030 caches: 16 lines of four long words, one tag and four valid bits per line
+    // ---------------------------------------------------------------------------------------
+
+    static final int LINES030 = 16;
+    final int[] icTag = new int[LINES030];
+    final boolean[] icValid = new boolean[LINES030 * 4];
+    final int[] icData = new int[LINES030 * 4];
+    final int[] dcTag = new int[LINES030];
+    final int[] dcFc = new int[LINES030];
+    final boolean[] dcValid = new boolean[LINES030 * 4];
+    final int[] dcData = new int[LINES030 * 4];
+    /** The 68030 data cache exists (it can still be disabled by the program, CACR bit 8). */
+    boolean dataCache;
+
+    // ---------------------------------------------------------------------------------------
+    // 68030 MMU registers: kept, never used to translate
+    // ---------------------------------------------------------------------------------------
+
+    int mmuTc, mmuTt0, mmuTt1, mmuSr;
+    long mmuSrp, mmuCrp;
 
     // ---------------------------------------------------------------------------------------
     // Timing
@@ -144,7 +197,7 @@ public final class Motorola68020 implements EventCpu {
 
     @Override
     public CpuModel model() {
-        return CpuModel.M68020;
+        return m68030 ? CpuModel.M68030 : CpuModel.M68020;
     }
 
     // =======================================================================================
@@ -168,13 +221,13 @@ public final class Motorola68020 implements EventCpu {
             final int op = irc;
             if (instructionObserver != null) instructionObserver.beforeInstruction(this);
             try {
-                Decoder020.OPS[op].run(this, op);
+                ops[op].run(this, op);
             } catch (BusFault f) {
                 busError();
             }
             if (extraCount >= 16) {
                 extraCount = 0;
-                b.idle(2 * CLK);
+                b.idle(2 * clk);
             }
             extraCount++;
             instructionCount++;
@@ -245,7 +298,7 @@ public final class Motorola68020 implements EventCpu {
     private void interrupt(int level) {
         for (;;) {
             exception(level + 24);
-            final int next = bus.ipl();
+            final int next = exceptionIpl;
             if (next <= 0 || intmask >= next) break;
             level = next;
         }
@@ -259,6 +312,8 @@ public final class Motorola68020 implements EventCpu {
     @Override
     public void powerOnReset(int startDelayCck) {
         reset();
+        mmuSrp = mmuCrp = 0;
+        mmuTt0 = mmuTt1 = mmuTc = 0;
         // The first instruction fetch comes one colour clock after the start delay.
         resetHold = (long) (Math.max(0, startDelayCck) + 1) * TimeBase.CCK;
     }
@@ -295,8 +350,18 @@ public final class Motorola68020 implements EventCpu {
         vbr = sfc = dfc = 0;
         irc = 0xFFFF;
         caar = 0;
-        cacr = 8;
-        setCaches();
+        if (m68030) {
+            cacr = 0;
+            holdAddr = -1;
+            // Only the enable bits of the MMU registers are cleared by a reset.
+            mmuTc &= ~0x80000000;
+            mmuTt0 &= ~0x80000000;
+            mmuTt1 &= ~0x80000000;
+            mmuSr = 0;
+        } else {
+            cacr = 8;
+            setCaches();
+        }
         ceStart = ceEnd = 0;
         stopped = 0;
         halted = false;
@@ -309,7 +374,7 @@ public final class Motorola68020 implements EventCpu {
 
     /** Internal time that overlaps the previous bus access: only the excess is spent. */
     void internal(int clocks) {
-        int cycs = clocks * CLK;
+        int cycs = clocks * clk;
         final long diff = ceEnd - ceStart;
         if (diff > 0) {
             if (diff >= cycs) {
@@ -324,7 +389,7 @@ public final class Motorola68020 implements EventCpu {
 
     /** Internal time that does not overlap anything (multiply, divide). */
     void internalFull(int clocks) {
-        bus.idle(clocks * CLK);
+        bus.idle(clocks * clk);
     }
 
     // =======================================================================================
@@ -332,42 +397,219 @@ public final class Motorola68020 implements EventCpu {
     // =======================================================================================
 
     int readByte(int a) {
+        if (dataCache) return dcRead(a, 0);
+        return busReadByte(a);
+    }
+
+    int readWord(int a) {
+        if (dataCache) return dcRead(a, 1);
+        return busReadWord(a);
+    }
+
+    int readLong(int a) {
+        if (dataCache) return dcRead(a, 2);
+        return busReadLong(a);
+    }
+
+    void writeByte(int a, int v) {
+        busWriteByte(a, v);
+        if (dataCache) dcWrite(a, v, 0);
+    }
+
+    void writeWord(int a, int v) {
+        busWriteWord(a, v);
+        if (dataCache) dcWrite(a, v, 1);
+    }
+
+    void writeLong(int a, int v) {
+        busWriteLong(a, v);
+        if (dataCache) dcWrite(a, v, 2);
+    }
+
+    private int busReadByte(int a) {
         ceStart = bus.cycles();
         final int v = bus.readByte(a);
         ceEnd = bus.cycles();
         return v;
     }
 
-    int readWord(int a) {
+    private int busReadWord(int a) {
         ceStart = bus.cycles();
         final int v = bus.readWord(a);
         ceEnd = bus.cycles();
         return v;
     }
 
-    int readLong(int a) {
+    private int busReadLong(int a) {
         ceStart = bus.cycles();
         final int v = bus.readLong(a);
         ceEnd = bus.cycles();
         return v;
     }
 
-    void writeByte(int a, int v) {
+    private void busWriteByte(int a, int v) {
         ceStart = bus.cycles();
         bus.writeByte(a, v);
         ceEnd = bus.cycles();
     }
 
-    void writeWord(int a, int v) {
+    private void busWriteWord(int a, int v) {
         ceStart = bus.cycles();
         bus.writeWord(a, v);
         ceEnd = bus.cycles();
     }
 
-    void writeLong(int a, int v) {
+    private void busWriteLong(int a, int v) {
         ceStart = bus.cycles();
         bus.writeLong(a, v);
         ceEnd = bus.cycles();
+    }
+
+    // =======================================================================================
+    // 68030 data cache
+    // =======================================================================================
+
+    private static final int[] SIZE_MASK = { 0xFF, 0xFFFF, 0xFFFFFFFF };
+    private static final int[] LEFT_MASK = { 0xFF000000, 0xFFFF0000, 0xFFFFFFFF };
+
+    /**
+     * A data read through the 68030's data cache ({@code size} 0 byte, 1 word, 2 long). A hit
+     * takes no time; a miss in cacheable memory reads the whole aligned long word and keeps it,
+     * filling the rest of the line in a burst when the line holds nothing else and bursts are
+     * enabled. An operand that spans two long words takes both. Memory the board does not let
+     * the processor cache is read as it is.
+     */
+    private int dcRead(int addr, int size) {
+        if ((cacr & 0x100) == 0) return busRead(addr, size);
+        final int fc = s != 0 ? 5 : 1;
+        final int width = 8 << size;
+        final int offset = 8 * (addr & 3);
+        final int a1 = addr & ~3;
+        final int v1 = dcLong(a1, fc);
+        if (dcMissed) return busRead(addr, size);
+        if (width + offset <= 32) return (v1 >>> (32 - (offset + width))) & SIZE_MASK[size];
+        final int v2 = dcLong(a1 + 4, fc);
+        if (dcMissed) return busRead(addr, size);
+        final long v64 = ((long) v1 << 32) | (v2 & 0xFFFFFFFFL);
+        return (int) (v64 >>> (64 - (offset + width))) & SIZE_MASK[size];
+    }
+
+    /** Set by {@link #dcLong} when the long word is in memory the data cache may not hold. */
+    private boolean dcMissed;
+
+    /** The aligned long word at {@code a} from the data cache, loading it on a miss. */
+    private int dcLong(int a, int fc) {
+        dcMissed = false;
+        final int line = (a >>> 4) & (LINES030 - 1);
+        final int lws = (a >>> 2) & 3;
+        final int slot = line * 4 + lws;
+        final int tag = a & ~((LINES030 << 4) - 1);
+        if (dcValid[slot] && dcTag[line] == tag && dcFc[line] == fc) return dcData[slot];
+        final int mode = bus.cacheMode(a);
+        if ((mode & CpuBus.CACHE_DATA) == 0) {
+            dcMissed = true;
+            return 0;
+        }
+        final int v = busReadLong(a);
+        dcUpdate(line, lws, tag, fc, v);
+        if ((mode & CpuBus.CACHE_DATA_BURST) != 0 && (cacr & 0x1100) == 0x1100) dcBurst(a, line, lws);
+        return v;
+    }
+
+    private void dcUpdate(int line, int lws, int tag, int fc, int v) {
+        final int base = line * 4;
+        if (dcTag[line] != tag) {
+            dcValid[base] = dcValid[base + 1] = dcValid[base + 2] = dcValid[base + 3] = false;
+        }
+        dcTag[line] = tag;
+        dcFc[line] = fc;
+        dcValid[base + lws] = true;
+        dcData[base + lws] = v;
+    }
+
+    /** The rest of a line that holds a single valid entry, from 32-bit memory. */
+    private void dcBurst(int a, int line, int lws) {
+        final int base = line * 4;
+        int valid = 0;
+        for (int i = 0; i < 4; i++) if (dcValid[base + i]) valid++;
+        if (valid != 1 || !bus.burstCapable(a)) return;
+        int i = lws;
+        final int lineAddr = a & ~15;
+        for (int j = 0; j < 3; j++) {
+            i = (i + 1) & 3;
+            dcData[base + i] = bus.readLongUntimed(lineAddr + i * 4);
+            dcValid[base + i] = true;
+            bus.idle(2 * clk);
+        }
+    }
+
+    private int busRead(int addr, int size) {
+        return size == 2 ? busReadLong(addr) : size == 1 ? busReadWord(addr) : busReadByte(addr);
+    }
+
+    /**
+     * A data write seen by the 68030's data cache, after it reached memory: a hit is updated;
+     * with write allocation (CACR WA) a long word aligned to four bytes is kept whatever the
+     * memory, and any other write that misses invalidates the entry.
+     */
+    private void dcWrite(int addr, int val, int size) {
+        if ((cacr & 0x100) == 0) return;
+        final int fc = s != 0 ? 5 : 1;
+        final boolean wa = (cacr & 0x2000) != 0;
+        final int width = 8 << size;
+        final int offset = 8 * (addr & 3);
+        final int a1 = addr & ~3;
+        int line = (a1 >>> 4) & (LINES030 - 1);
+        int lws = (a1 >>> 2) & 3;
+        int slot = line * 4 + lws;
+        int tag = a1 & ~((LINES030 << 4) - 1);
+        boolean hit = dcTag[line] == tag && dcFc[line] == fc && dcValid[slot];
+        if (width == 32 && offset == 0 && wa) {
+            dcUpdate(line, lws, tag, fc, val);
+            return;
+        }
+        if (hit) {
+            final int keep = LEFT_MASK[size] >>> offset;
+            final int left = val << (32 - width);
+            dcData[slot] = (dcData[slot] & ~keep) | (left >>> offset);
+        } else if (wa) {
+            dcValid[slot] = false;
+        }
+        if (width + offset > 32) {
+            final int a2 = a1 + 4;
+            line = (a2 >>> 4) & (LINES030 - 1);
+            lws = (a2 >>> 2) & 3;
+            slot = line * 4 + lws;
+            tag = a2 & ~((LINES030 << 4) - 1);
+            hit = dcTag[line] == tag && dcFc[line] == fc && dcValid[slot];
+            if (hit) {
+                final int over = width + offset - 32;
+                dcData[slot] = (dcData[slot] & (int) (0xFFFFFFFFL >>> over)) | (val << (32 - over));
+            } else if (wa) {
+                dcValid[slot] = false;
+            }
+        }
+    }
+
+    /** Drops every data cache entry holding a byte of {@code [address, address + length)}. */
+    @Override
+    public void hostWrote(int address, int length) {
+        if (!dataCache || length <= 0) return;
+        final long start = address & 0xFFFFFFFFL;
+        final long end = start + length;
+        for (int line = 0; line < LINES030; line++) {
+            final long base = (dcTag[line] | (line << 4)) & 0xFFFFFFFFL;
+            if (base + 16 <= start || base >= end) continue;
+            for (int lws = 0; lws < 4; lws++) {
+                final long a = base + 4 * lws;
+                if (a + 4 > start && a < end) dcValid[line * 4 + lws] = false;
+            }
+        }
+    }
+
+    /** Turns the 68030's data cache on or off (it has one; tests compare against machines without). */
+    public void setDataCache(boolean on) {
+        dataCache = m68030 && on;
     }
 
     int read(int a, int size) {
@@ -398,7 +640,7 @@ public final class Motorola68020 implements EventCpu {
         ceStart = bus.cycles();
         // Two opcode fetches back to back cost two more clocks.
         if (opcode && ceStart == cePrefetchEnd) {
-            bus.idle(2 * CLK);
+            bus.idle(2 * clk);
             ceStart = bus.cycles();
         }
         final int data = bus.fetchLong(addr);
@@ -408,6 +650,67 @@ public final class Motorola68020 implements EventCpu {
             cacheTag[index] = tag;
             cacheValid[index] = true;
             cacheData[index] = data;
+        }
+        holdAddr = addr;
+        holdData = data;
+    }
+
+    /**
+     * The 68030's instruction fetch: loads the holding register with the long word at
+     * {@code addr}, from the cache or the bus. A miss in 32-bit memory with burst enabled, on a
+     * line holding no other valid entry, fills the rest of the line, one clock less per long word
+     * than a single access. A fetch that faults leaves the holding register invalid until the
+     * next refill of the queue, and no exception is taken.
+     */
+    private void fillIcache030(int addr) {
+        addr &= ~3;
+        if (holdAddr == addr || !holdValid) return;
+        final int line = (addr >>> 4) & (LINES030 - 1);
+        final int lws = (addr >>> 2) & 3;
+        final int slot = line * 4 + lws;
+        final int tag = s | (addr & ~((LINES030 << 4) - 1));
+        if ((cacr & 1) != 0 && icValid[slot] && icTag[line] == tag) {
+            holdAddr = addr;
+            holdData = icData[slot];
+            return;
+        }
+        ceStart = bus.cycles();
+        final int data;
+        try {
+            data = bus.fetchLong(addr);
+        } catch (BusFault f) {
+            holdValid = false;
+            holdAddr = -1;
+            holdData = -1;
+            ceEnd = bus.cycles();
+            cePrefetchEnd = ceStart;
+            return;
+        }
+        ceEnd = bus.cycles();
+        cePrefetchEnd = ceStart;
+        if ((cacr & 3) == 1) {
+            final int base = line * 4;
+            if (icTag[line] != tag) {
+                icValid[base] = icValid[base + 1] = icValid[base + 2] = icValid[base + 3] = false;
+            }
+            icTag[line] = tag;
+            icValid[slot] = true;
+            icData[slot] = data;
+        }
+        if ((cacr & 0x11) == 0x11 && bus.burstCapable(addr)) {
+            final int base = line * 4;
+            int valid = 0;
+            for (int i = 0; i < 4; i++) if (icValid[base + i]) valid++;
+            if (valid == 1) {
+                int i = lws;
+                final int lineAddr = addr & ~15;
+                for (int j = 0; j < 3; j++) {
+                    i = (i + 1) & 3;
+                    icData[base + i] = bus.readLongUntimed(lineAddr + i * 4);
+                    icValid[base + i] = true;
+                    bus.idle(2 * clk);
+                }
+            }
         }
         holdAddr = addr;
         holdData = data;
@@ -424,9 +727,14 @@ public final class Motorola68020 implements EventCpu {
         pf1 = pf2;
         pipeline(wordPc);
         if ((wordPc & 2) != 0) {
-            if (pipelineStop >= 0) fillIcache(wordPc + 6, opcode);
+            if (pipelineStop >= 0) {
+                if (m68030) fillIcache030(wordPc + 6);
+                else fillIcache(wordPc + 6, opcode);
+            }
             pf2 = holdData >>> 16;
         } else {
+            // The 68030 reloads the holding register when a refill left it elsewhere.
+            if (m68030 && pipelineStop >= 0 && holdAddr != wordPc + 4) fillIcache030(wordPc + 4);
             pf2 = holdData & 0xFFFF;
         }
         if (observer != null) observer.consumed(opcode);
@@ -499,7 +807,7 @@ public final class Motorola68020 implements EventCpu {
         }
         pipelineR8a = Decoder020.DISP0[w];
         pipelineR8b = Decoder020.DISP1[w];
-        pipelinePos = Decoder020.LENGTH[w];
+        pipelinePos = lengths[w];
         if (pipelinePos > 0 && Decoder020.BRANCH[w] > 0) pipelineStop = 1;
     }
 
@@ -523,12 +831,16 @@ public final class Motorola68020 implements EventCpu {
         pf0 = pf1;
         pf1 = pf2;
         pf2 = w & 0xFFFF;
-        pfValid = (pfValid >> 1) | 4;
+        pfValid = (pfValid >> 1) | (holdValid ? 4 : 0);
         if (idx >= 1) pipeline(pcAligned);
     }
 
     /** Refills the queue at {@link #pc} after a change of flow, then prefetches the opcode. */
     void fillPrefetchNoTrace() {
+        if (m68030) {
+            fillPrefetch030();
+            return;
+        }
         final int pc2 = pc;
         final int a = pc & ~3;
         resetPipeline();
@@ -549,6 +861,31 @@ public final class Motorola68020 implements EventCpu {
         irc = consume(pc, true);
     }
 
+    /** The 68030's refill: the holding register is dropped and made valid again first. */
+    private void fillPrefetch030() {
+        final int pc2 = pc;
+        final int a = pc & ~3;
+        resetPipeline();
+        holdValid = true;
+        holdAddr = -1;
+        pfValid = 0;
+        fillIcache030(a);
+        if ((pc2 & 2) != 0) {
+            addPrefetch(0, holdData, pc2);
+        } else {
+            addPrefetch(0, holdData >>> 16, pc2);
+            addPrefetch(1, holdData, pc2);
+        }
+        fillIcache030(a + 4);
+        if ((pc2 & 2) != 0) {
+            addPrefetch(1, holdData >>> 16, pc2);
+            addPrefetch(2, holdData, pc2);
+        } else {
+            addPrefetch(2, holdData >>> 16, pc2);
+        }
+        irc = consume(pc, true);
+    }
+
     /** {@link #fillPrefetchNoTrace()} after a branch: also a T0 trace point. */
     void fillPrefetch() {
         fillPrefetchNoTrace();
@@ -558,6 +895,10 @@ public final class Motorola68020 implements EventCpu {
     /** The cache control register changed: invalidations, holding register dropped. */
     void setCaches() {
         holdAddr = -1;
+        if (m68030) {
+            setCaches030();
+            return;
+        }
         if ((cacr & 0x08) != 0) {
             java.util.Arrays.fill(cacheValid, false);
             cacr &= ~0x08;
@@ -565,6 +906,26 @@ public final class Motorola68020 implements EventCpu {
         if ((cacr & 0x04) != 0) {
             cacheValid[(caar >>> 2) & 63] = false;
             cacr &= ~0x04;
+        }
+    }
+
+    /** The 68030's clear bits: whole caches (CI, CD) or the entry CAAR names (CEI, CED). */
+    private void setCaches030() {
+        if ((cacr & 0x08) != 0) {
+            java.util.Arrays.fill(icValid, false);
+            cacr &= ~0x08;
+        }
+        if ((cacr & 0x04) != 0) {
+            icValid[((caar >>> 4) & (LINES030 - 1)) * 4 + ((caar >>> 2) & 3)] = false;
+            cacr &= ~0x04;
+        }
+        if ((cacr & 0x800) != 0) {
+            java.util.Arrays.fill(dcValid, false);
+            cacr &= ~0x800;
+        }
+        if ((cacr & 0x400) != 0) {
+            dcValid[((caar >>> 4) & (LINES030 - 1)) * 4 + ((caar >>> 2) & 3)] = false;
+            cacr &= ~0x400;
         }
     }
 
@@ -886,9 +1247,17 @@ public final class Motorola68020 implements EventCpu {
             return;
         }
         pc = newpc;
+        exceptionIpl = bus.ipl();
         fillPrefetchNoTrace();
         exceptionCheckTrace(nr);
     }
+
+    /**
+     * The interrupt level seen at the end of the last exception, when the handler's address
+     * is loaded and before the queue is refilled from it: whether an interrupt exception is
+     * followed at once by another one is decided on this level.
+     */
+    private int exceptionIpl;
 
     private int exceptionPc(int nr, int currpc) {
         return (nr == 2 || nr == 3 || nr == 4 || nr == 8 || nr == 10 || nr == 11) ? instructionPc : currpc;

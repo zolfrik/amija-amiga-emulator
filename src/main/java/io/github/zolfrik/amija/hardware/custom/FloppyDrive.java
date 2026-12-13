@@ -20,7 +20,7 @@
 
 package io.github.zolfrik.amija.hardware.custom;
 
-import io.github.zolfrik.amija.audio.FloppySound;
+import io.github.zolfrik.amija.hardware.common.SeededRandom;
 import io.github.zolfrik.amija.media.DiskImage;
 
 import java.io.IOException;
@@ -310,9 +310,9 @@ public final class FloppyDrive {
     public String getId() { return id; }
 
     // Cosmetic drive sound (click/spin/startup). Null = no sound, at no cost.
-    // Attached only by whoever wants it (currently Amija); see FloppySound.
-    private FloppySound floppySound;
-    public void setFloppySound(FloppySound sound) { this.floppySound = sound; }
+    // Attached only by a host that plays the drive's sound; see DriveSoundListener.
+    private DriveSoundListener floppySound;
+    public void setFloppySound(DriveSoundListener sound) { this.floppySound = sound; }
 
     // =========================================================================
     // Main tick
@@ -1194,32 +1194,32 @@ public final class FloppyDrive {
      * {@code id} keeps two drives from getting the same platter, and
      * {@code String.hashCode()} is specified by the language, so it is reproducible.
      */
-    private final java.util.Random angleRng;
+    private final SeededRandom angleRng;
 
     /**
      * The /RDY spin-up tail ({@link #readyUpDelay()}) has its own generator, seeded like
      * {@link #angleRng}, so the platter angle of an insert never depends on how many
      * motor-ons came before it.
      */
-    private final java.util.Random readyTailRng;
+    private final SeededRandom readyTailRng;
 
     /** The bits of {@link #slipShifter()}, seeded like {@link #angleRng}. */
-    private final java.util.Random shiftRng;
+    private final SeededRandom shiftRng;
 
     /** The jitter draws ({@link #slipJitterCells()}), seeded like {@link #angleRng}. */
-    private final java.util.Random jitterRng;
+    private final SeededRandom jitterRng;
 
     /** The cells of an unformatted track, seeded like {@link #angleRng}. */
-    private final java.util.Random noiseRng;
+    private final SeededRandom noiseRng;
 
-    private static java.util.Random newAngleRng(String id) {
+    private static SeededRandom newAngleRng(String id) {
         return newDriveRng(id, 0);
     }
 
-    private static java.util.Random newDriveRng(String id, int salt) {
+    private static SeededRandom newDriveRng(String id, int salt) {
         Long seed = Long.getLong("amiga.diskseed");
-        return seed == null ? new java.util.Random()
-                            : new java.util.Random(seed * 31 + (id == null ? 0 : id.hashCode())
+        return seed == null ? SeededRandom.unseeded()
+                            : new SeededRandom(seed * 31 + (id == null ? 0 : id.hashCode())
                                                    + salt * 0x9E3779B9L);
     }
 

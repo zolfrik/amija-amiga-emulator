@@ -21,6 +21,7 @@
 package io.github.zolfrik.amija.hardware.common.cpu;
 
 import io.github.zolfrik.amija.hardware.common.cpu.event.EventCpu;
+import io.github.zolfrik.amija.hardware.common.cpu.event.TimeBase;
 import io.github.zolfrik.amija.hardware.common.cpu.m68k.Motorola68000E;
 import io.github.zolfrik.amija.hardware.common.cpu.m68k.Motorola68010E;
 import io.github.zolfrik.amija.hardware.common.cpu.m68k.Motorola68020;
@@ -37,6 +38,8 @@ import java.util.Locale;
  *   <li>{@link #M68020}: the 68EC020 of the Amiga 1200, at four clocks per colour clock.
  *       Event-driven: it runs whole instructions and pulls the chipset forward through its
  *       bus, instead of being clocked edge by edge.</li>
+ *   <li>{@link #M68030}: the 68020's successor, at eight clocks per colour clock, with
+ *       24-bit addressing and no address translation. Event-driven like the 68020.</li>
  *   <li>{@link #M68000E}, {@link #M68010E}: the 68000 and the 68010, event-driven like the
  *       68020, with the same timing as the clocked ones.</li>
  * </ul>
@@ -50,7 +53,8 @@ public enum CpuModel {
     M68010("68010", false),
     M68020("68020", true),
     M68000E("68000E", true),
-    M68010E("68010E", true);
+    M68010E("68010E", true),
+    M68030("68030", true);
 
     private final String label;
     private final boolean eventDriven;
@@ -80,7 +84,21 @@ public enum CpuModel {
 
     /** The processors offered to the user: the event-driven ones. */
     public static CpuModel[] selectable() {
-        return new CpuModel[] { M68000E, M68010E, M68020 };
+        return new CpuModel[] { M68000E, M68010E, M68020, M68030 };
+    }
+
+    /** A 68020 or later: 32-bit data bus, its own instruction cache. */
+    public boolean isAtLeast68020() {
+        return this == M68020 || this == M68030;
+    }
+
+    /** Units of the event-driven time base in one processor clock. */
+    public int clockUnits() {
+        switch (this) {
+            case M68020: return TimeBase.CLOCK_14MHZ;
+            case M68030: return TimeBase.CLOCK_28MHZ;
+            default: return TimeBase.CLOCK_7MHZ;
+        }
     }
 
     /** The event-driven processor with the same part number: this one if it already is. */
@@ -109,6 +127,11 @@ public enum CpuModel {
         switch (this) {
             case M68000E: return new Motorola68000E();
             case M68010E: return new Motorola68010E();
+            case M68030: {
+                final Motorola68020 cpu = new Motorola68020(M68030);
+                cpu.setDataCache(true);
+                return cpu;
+            }
             default: return new Motorola68020();
         }
     }

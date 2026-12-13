@@ -104,7 +104,7 @@ public final class HardFile implements AutoCloseable {
     private final Path path;
     private final long size;
     private final byte[] data;          // the whole image, or null when accessed in place
-    private final FileChannel channel;  // the open image, or null when in memory
+    private final InPlace channel;      // the open image, or null when in memory
     private boolean readOnly;
     private boolean modified;
     // Session writes to a read-only image accessed in place, by block number.
@@ -120,7 +120,30 @@ public final class HardFile implements AutoCloseable {
     // Construction
     // =========================================================================
 
-    private HardFile(Path path, long size, byte[] data, FileChannel channel, boolean readOnly) {
+    /** The image file accessed in place, at absolute positions. */
+    private interface InPlace {
+        int read(ByteBuffer dst, long position) throws IOException;
+
+        int write(ByteBuffer src, long position) throws IOException;
+
+        boolean isOpen();
+
+        void force() throws IOException;
+
+        void close() throws IOException;
+    }
+
+    private static InPlace inPlace(FileChannel ch) {
+        return new InPlace() {
+            @Override public int read(ByteBuffer dst, long position) throws IOException { return ch.read(dst, position); }
+            @Override public int write(ByteBuffer src, long position) throws IOException { return ch.write(src, position); }
+            @Override public boolean isOpen() { return ch.isOpen(); }
+            @Override public void force() throws IOException { ch.force(false); }
+            @Override public void close() throws IOException { ch.close(); }
+        };
+    }
+
+    private HardFile(Path path, long size, byte[] data, InPlace channel, boolean readOnly) {
         this.path = path;
         this.size = size;
         this.data = data;
@@ -155,7 +178,7 @@ public final class HardFile implements AutoCloseable {
             FileChannel ch = readOnly
                     ? FileChannel.open(p, StandardOpenOption.READ)
                     : FileChannel.open(p, StandardOpenOption.READ, StandardOpenOption.WRITE);
-            hf = new HardFile(p, size, null, ch, readOnly);
+            hf = new HardFile(p, size, null, inPlace(ch), readOnly);
         }
         try {
             hf.parse();
@@ -170,8 +193,22 @@ public final class HardFile implements AutoCloseable {
     // Geometry / partition parsing
     // =========================================================================
 
+    /** {@code true} if the image carries a partition table (RDB). */
+    public boolean hasPartitionTable() { return partitionTable; }
+
+    private boolean partitionTable;
+
+    /**
+     * Boot priority of an image without a partition table, whose single partition has no
+     * priority of its own. An image with a table keeps the priorities written in it.
+     */
+    public void setUnpartitionedBootPriority(int pri) {
+        if (!partitionTable && !partitions.isEmpty()) partitions.get(0).bootPri = pri;
+    }
+
     private void parse() {
         long rdb = seekRDB();
+        partitionTable = rdb >= 0;
         if (rdb >= 0) {
             parseRDB(rdb);
         } else {
@@ -470,7 +507,7 @@ public final class HardFile implements AutoCloseable {
         if (readOnly) return;
         if (channel != null) {
             try {
-                if (channel.isOpen()) channel.force(false);
+                if (channel.isOpen()) channel.force();
             } catch (IOException e) {
                 System.err.println("[HDF] Save failed for " + path + ": " + e.getMessage());
             }

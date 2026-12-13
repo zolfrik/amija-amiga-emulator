@@ -28,6 +28,8 @@ public final class TimeBase {
     public static final int CCK = 512;
     /** Units in one clock of a processor running at four clocks per colour clock (14 MHz). */
     public static final int CLOCK_14MHZ = CCK / 4;
+    /** Units in one clock of a processor running at eight clocks per colour clock (28 MHz). */
+    public static final int CLOCK_28MHZ = CCK / 8;
     /** Units in one clock of a processor running at two clocks per colour clock (7 MHz). */
     public static final int CLOCK_7MHZ = CCK / 2;
 }

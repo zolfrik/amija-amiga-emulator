@@ -79,6 +79,7 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Container;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
 import java.awt.Font;
@@ -129,7 +130,12 @@ public final class ConfigDialog {
          * configuration kept inside the slot, which the caller restores before rebuilding
          * the machine and retrying the load.
          */
-        STATE_RESTORE
+        STATE_RESTORE,
+        /**
+         * "Paste Text": the popup closes without applying its changes, the emulation resumes
+         * and the caller types the host's clipboard on the Amiga keyboard.
+         */
+        PASTE_TEXT
     }
 
     /**
@@ -167,6 +173,9 @@ public final class ConfigDialog {
     /** Whether the popup offers the A500 with an A570 CD drive (built, not yet released). */
     private static final boolean A570_OFFERED = false;
 
+    /** Width of the popup when it opens, before scaling: shows every button of the Expert rows. */
+    private static final int DEFAULT_WIDTH = 758;
+
     // A method, not a constant: the size depends on the interface scale, which must be read
     // when the component is built, not when the class loads.
     private static Dimension driveToolButtonSize() {
@@ -175,6 +184,7 @@ public final class ConfigDialog {
 
     private static final Icon LOCK_CLOSED_ICON = new LockIcon(true);
     private static final Icon LOCK_OPEN_ICON = new LockIcon(false);
+    private static final Icon NEW_ICON = new NewIcon();
 
     /** File sources of the popup; each one remembers its own last folder. */
     private enum BrowseKind { FLOPPY, ROM, HDF, WHDLOAD, MEDIA }
@@ -184,6 +194,7 @@ public final class ConfigDialog {
     private static final Integer[] SLOW_RAM_OPTIONS = { 0, 512, 1024, 1536, 1792 };
     // Fast RAM: powers of two from 512 KB to 8 MB (Zorro II AutoConfig constraint), 0=none.
     private static final Integer[] FAST_RAM_OPTIONS = { 0, 512, 1024, 2048, 4096, 8192 };
+    private static final Integer[] RTG_VRAM_OPTIONS = { 0, 1024, 2048, 4096 };
 
     // Palette sobria/professionale.
     private static final Color BG        = new Color(0x2B, 0x2D, 0x31);
@@ -239,7 +250,8 @@ public final class ConfigDialog {
             java.util.function.BiConsumer<String, Float> shaderParamUpdater,
             java.util.function.Supplier<String> onSaveState,
             java.util.function.Supplier<LoadStateOutcome> onLoadState,
-            RemotePlayControl remotePlay, MisterControl mister, DriveHardware hardware,
+            RemotePlayControl remotePlay, MisterControl mister,
+            io.github.zolfrik.amija.display.crt.CrtControl crt, DriveHardware hardware,
             RewindControl rewind, io.github.zolfrik.amija.net.serial.SerialControl serial) {
         final Result[] result = { Result.CANCEL };
 
@@ -418,12 +430,110 @@ public final class ConfigDialog {
         JComboBox<Integer> fastCombo = kbCombo(FAST_RAM_OPTIONS, config.fastRamKb());
         JLabel fastLabel = addRow(system, 10, "label.fastram", fastCombo, null);
 
+        // The AmiJa graphics board: its video memory shares the Zorro II space with the Fast
+        // RAM, hence its place next to it. Expert only, like the CD-ROM drive.
+        // Beside it, in the same column, whether the emulator writes the board's monitor
+        // file: the drop-down gives up the room, so the row ends where the others do.
+        JComboBox<Integer> rtgCombo = kbCombo(RTG_VRAM_OPTIONS, config.storedRtgVramKb());
+        JCheckBox rtgMonitorCheck = check(Messages.t("rtg.monitor"), config.rtgMonitorInstall());
+        tip("rtg.monitor", rtgMonitorCheck);
+        JPanel rtgRow = new JPanel(new BorderLayout(px(10), 0));
+        rtgRow.setOpaque(false);
+        rtgRow.add(rtgCombo, BorderLayout.CENTER);
+        rtgRow.add(rtgMonitorCheck, BorderLayout.EAST);
+        JLabel rtgLabel = addRow(system, 11, "label.rtg", rtgRow, null);
+        tip("label.rtg", rtgCombo);
+        Runnable rtgMonitorEnabled = () -> rtgMonitorCheck.setEnabled((Integer) rtgCombo.getSelectedItem() > 0);
+        rtgCombo.addActionListener(e -> rtgMonitorEnabled.run());
+        rtgMonitorEnabled.run();
+
+        // Fast RAM and the board's video memory share the Zorro II space: each drop-down
+        // offers only what fits next to the other's choice. On a machine without the board
+        // (CD32, CDTV) the Fast RAM has the whole space.
+        boolean[] boardApplies = { true };
+        boolean[] linking = { false };
+        Runnable linkZorro = () -> {
+            if (linking[0]) return;
+            linking[0] = true;
+            try {
+                int fast = (Integer) fastCombo.getSelectedItem();
+                int rtg = (Integer) rtgCombo.getSelectedItem();
+                int space = HardwareRules.ZORRO_II_KB;
+                if (boardApplies[0] && fast + rtg > space) {
+                    rtg = largestFitting(RTG_VRAM_OPTIONS, space - fast);
+                }
+                setKbOptions(fastCombo, FAST_RAM_OPTIONS, boardApplies[0] ? space - rtg : space, fast);
+                setKbOptions(rtgCombo, RTG_VRAM_OPTIONS, space - fast, rtg);
+            } finally {
+                linking[0] = false;
+            }
+        };
+        fastCombo.addActionListener(e -> linkZorro.run());
+        rtgCombo.addActionListener(e -> linkZorro.run());
+        linkZorro.run();
+
         // PAL/NTSC video mode: changing it requires restarting the emulator (handled by
         // Amija: an OK with a different mode forces a cold restart).
         JComboBox<VideoMode> videoModeCombo = new JComboBox<>(VideoMode.values());
         videoModeCombo.setSelectedItem(config.videoMode());
         videoModeCombo.setMaximumSize(dim(160, 26));
-        JLabel videoLabel = addRow(system, 11, "label.videomode", videoModeCombo, null);
+        JLabel videoLabel = addRow(system, 12, "label.videomode", videoModeCombo, null);
+
+        // Standard machines, Expert only: each button sets the whole System section to that
+        // model. With a Kickstart folder its ROMs are chosen as Auto mode would choose them;
+        // without one the ROM fields keep what they hold, except a ROM that would make the
+        // machine another one (a CDTV extended ROM, a CD32 Kickstart), which is cleared.
+        JPanel presetRow = new JPanel(new java.awt.GridLayout(1, MachinePreset.values().length, px(6), 0));
+        presetRow.setOpaque(false);
+        for (MachinePreset preset : MachinePreset.values()) {
+            JButton b = button(preset.label, false);
+            tip("machine.preset", b);
+            b.addActionListener(e -> {
+                String dir = ksDirField.getText().trim();
+                KickstartFolder.Result scan = dir.isEmpty() ? null
+                        : ksScan[0] != null && dir.equals(ksScanDir[0]) ? ksScan[0]
+                        : scanQuietly(dir);
+                java.util.function.Function<KickstartFolder.Role, String> rom = role -> {
+                    KickstartFolder.Found f = role == null || scan == null ? null : scan.get(role);
+                    return f == null ? null : f.path().toString();
+                };
+                String ks = rom.apply(preset.kickstart);
+                if (ks != null) {
+                    kickField.setText(ks);
+                } else if (preset != MachinePreset.CD32
+                        && KickstartImage.isCd32Kickstart(kickField.getText().trim())) {
+                    kickField.setText("");
+                }
+                kickField.setCaretPosition(0);
+                String ext = rom.apply(preset.extRom);
+                if (preset == MachinePreset.CD32) {
+                    if (ext != null) cdExt.setText(ext);
+                } else if (preset == MachinePreset.CDTV) {
+                    if (ext != null) cdtvExt.setText(ext);
+                } else {
+                    cdtvExt.setText("");
+                }
+                cdExt.setCaretPosition(0);
+                cdtvExt.setCaretPosition(0);
+                a570Check.setSelected(false);
+                cpuCombo.setSelectedItem(preset.cpu);
+                chipsetCombo.setSelectedItem(preset.chipset);
+                selectKb(chipCombo, preset.chipKb);
+                selectKb(slowCombo, preset.slowKb);
+                selectKb(fastCombo, 0);
+                selectKb(rtgCombo, 0);
+                videoModeCombo.setSelectedItem(VideoMode.PAL);
+            });
+            presetRow.add(b);
+        }
+        GridBagConstraints presetGc = new GridBagConstraints();
+        presetGc.gridy = 13;
+        presetGc.gridx = 0;
+        presetGc.gridwidth = 3;
+        presetGc.weightx = 1;
+        presetGc.fill = GridBagConstraints.HORIZONTAL;
+        presetGc.insets = new Insets(px(10), px(4), px(4), px(4));
+        system.add(presetRow, presetGc);
 
         // -------------------------------------------------------------------
         // Section: Game ports
@@ -581,29 +691,55 @@ public final class ConfigDialog {
         }
 
         // -------------------------------------------------------------------
-        // Section: Hard disk (master / slave)
+        // Section: Hard disks, four units mounted in order: each holds a hard disk image
+        // or a folder of this computer, never both (the type chosen in the row's combo).
         // -------------------------------------------------------------------
         JPanel hds = section(Messages.t("section.harddisks"));
-        int hdCount = AmigaConfig.HD_UNITS.length;
-        JCheckBox[] hdEnabled = new JCheckBox[hdCount];
+        int hdCount = AmigaConfig.HD_SLOTS;
+        @SuppressWarnings("unchecked")
+        JComboBox<String>[] hdKind = new JComboBox[hdCount];
         JTextField[] hdDisk   = new JTextField[hdCount];
         JToggleButton[] hdReadOnly = new JToggleButton[hdCount];
+        JCheckBox[] hdBoot = new JCheckBox[hdCount];
         for (int i = 0; i < hdCount; i++) {
-            JCheckBox enabled = check(Messages.t("hd." + AmigaConfig.HD_UNITS[i]), config.hdEnabled(i));
-            JTextField disk = textField(config.hdDisk(i) == null ? "" : config.hdDisk(i));
+            JComboBox<String> kind = new JComboBox<>(new String[] {
+                    Messages.t("hd.kind.hdf", i + 1), Messages.t("hd.kind.folder", i + 1) });
+            kind.setSelectedIndex(config.hdKind(i) == AmigaConfig.HdKind.FOLDER ? 1 : 0);
+            JTextField disk = textField(config.hdPath(i) == null ? "" : config.hdPath(i));
             JButton diskBrowse = browseButton();
             JToggleButton diskReadOnly = readOnlyButton(config.hdReadOnly(i));
+            JCheckBox boot = check(Messages.t("hd.boot"),
+                    config.storedHdBootPriority(i) > AmigaConfig.NO_BOOT);
             JButton diskEject = ejectButton();
+            JButton diskNew = new JButton(NEW_ICON);
+            diskNew.setFocusPainted(false);
+            styleDriveToolButton(diskNew);
 
             Runnable sync = () -> {
-                boolean on = enabled.isSelected();
-                disk.setEnabled(on);
-                diskBrowse.setEnabled(on);
-                diskReadOnly.setEnabled(on);
-                diskEject.setEnabled(on && !disk.getText().trim().isEmpty());
+                boolean has = !disk.getText().trim().isEmpty();
+                diskNew.setVisible(kind.getSelectedIndex() == 0);
+                diskReadOnly.setEnabled(has);
+                boot.setEnabled(has);
+                diskEject.setEnabled(has);
             };
+            // Changing the type empties the unit: an image path is no folder, and vice versa.
+            kind.addActionListener(e -> {
+                boolean folder = kind.getSelectedIndex() == 1;
+                String path = disk.getText().trim();
+                if (!path.isEmpty() && new File(path).isDirectory() != folder) disk.setText("");
+                sync.run();
+            });
             diskBrowse.addActionListener(e -> {
-                browse(dialog, config, BrowseKind.HDF, disk, Messages.t("chooser.hdf"), "hdf");
+                if (kind.getSelectedIndex() == 1) {
+                    File chosen = chooseDirectory(dialog, config, disk.getText(),
+                            Messages.t("chooser.hostfs"));
+                    if (chosen != null) {
+                        disk.setText(chosen.getAbsolutePath());
+                        disk.setCaretPosition(disk.getText().length());
+                    }
+                } else {
+                    browse(dialog, config, BrowseKind.HDF, disk, Messages.t("chooser.hdf"), "hdf");
+                }
                 sync.run();
             });
             diskEject.addActionListener(e -> {
@@ -611,7 +747,22 @@ public final class ConfigDialog {
                 disk.setCaretPosition(0);
                 sync.run();
             });
-            enabled.addActionListener(e -> sync.run());
+            // A new, empty image, written where the user says and put in this unit.
+            diskNew.addActionListener(e -> {
+                File made = NewHardDiskDialog.show(dialog, config);
+                if (made != null) {
+                    disk.setText(made.getAbsolutePath());
+                    disk.setCaretPosition(disk.getText().length());
+                    diskReadOnly.setSelected(false);
+                    boot.setSelected(true);
+                }
+                sync.run();
+            });
+            disk.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+                @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { sync.run(); }
+                @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { sync.run(); }
+                @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { sync.run(); }
+            });
             classicSyncs.add(sync);
             sync.run();
 
@@ -620,12 +771,22 @@ public final class ConfigDialog {
             trailing.add(diskBrowse);
             trailing.add(diskReadOnly);
             trailing.add(diskEject);
+            // The button's place stays when it is hidden, so Boot lines up on every row.
+            JPanel newSlot = new JPanel(new java.awt.BorderLayout());
+            newSlot.setOpaque(false);
+            newSlot.setPreferredSize(driveToolButtonSize());
+            newSlot.add(diskNew);
+            trailing.add(newSlot);
+            trailing.add(boot);
 
-            hdEnabled[i] = enabled;
+            hdKind[i] = kind;
             hdDisk[i] = disk;
             hdReadOnly[i] = diskReadOnly;
-            tip("hd." + AmigaConfig.HD_UNITS[i], enabled, disk);
-            addRow(hds, i, enabled, disk, trailing);
+            hdBoot[i] = boot;
+            tip("hd.unit", kind, disk);
+            tip("hd.boot", boot);
+            tip("hd.new", diskNew);
+            addRow(hds, i, kind, disk, trailing);
         }
 
         // -------------------------------------------------------------------
@@ -702,6 +863,39 @@ public final class ConfigDialog {
         tip("cd32.disc", cdLabel, cdDisc);
         addRow(cd32Panel, 0, cdLabel, cdDisc, cdTrailing);
 
+        // -------------------------------------------------------------------
+        // Section: the CD-ROM drive of a floppy machine (served by the AmiJa bridge board).
+        // Expert only.
+        // -------------------------------------------------------------------
+        JPanel hostPanel = section(Messages.t("section.hostfs"));
+        JCheckBox cdromCheck = check(Messages.t("hostfs.cdrom"), config.storedCdromEnabled());
+        JTextField cdromImage = textField(config.cdromImage() == null ? "" : config.cdromImage());
+        JButton cdromBrowse = browseButton();
+        JButton cdromEject = ejectButton();
+        Runnable cdromSync = () -> {
+            boolean on = cdromCheck.isSelected();
+            cdromImage.setEnabled(on);
+            cdromBrowse.setEnabled(on);
+            cdromEject.setEnabled(on && !cdromImage.getText().trim().isEmpty());
+        };
+        cdromCheck.addActionListener(e -> cdromSync.run());
+        cdromBrowse.addActionListener(e -> {
+            browse(dialog, config, BrowseKind.MEDIA, cdromImage, Messages.t("chooser.cdrom"),
+                    "cue", "iso", "zip");
+            cdromSync.run();
+        });
+        cdromEject.addActionListener(e -> {
+            cdromImage.setText("");
+            cdromSync.run();
+        });
+        cdromSync.run();
+        JPanel cdromTrailing = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0));
+        cdromTrailing.setOpaque(false);
+        cdromTrailing.add(cdromBrowse);
+        cdromTrailing.add(cdromEject);
+        tip("hostfs.cdrom", cdromCheck, cdromImage);
+        addRow(hostPanel, 0, cdromCheck, cdromImage, cdromTrailing);
+
 
         // -------------------------------------------------------------------
         // Section: Drives, the single list of Auto mode, which replaces the three sections
@@ -717,9 +911,12 @@ public final class ConfigDialog {
         String runningKs = config.kickstartPath();
         boolean runningBuiltin = hardware != null
                 && (runningKs.isEmpty() || !new File(runningKs).isFile());
-        ksScanned[0] = () -> driveList.setLiveDrivesReplaced(
-                runningBuiltin && !ksDirField.getText().trim().isEmpty()
-                && hasSocketKickstart(ksScan[0]));
+        // Likewise a machine configured in Expert stops being the one the list describes when
+        // Expert is switched off: Auto builds its own.
+        boolean[] leftExpert = { false };
+        ksScanned[0] = () -> driveList.setLiveDrivesReplaced(leftExpert[0]
+                || (runningBuiltin && !ksDirField.getText().trim().isEmpty()
+                && hasSocketKickstart(ksScan[0])));
         ksScanned[0].run();
 
         // The media as the three classic sections see them, and how to put them back: the
@@ -731,9 +928,9 @@ public final class ConfigDialog {
                 s.floppyConnected[i] = driveEnabled[i].isSelected();
                 s.floppyReadOnly[i] = driveReadOnly[i].isSelected();
             }
-            for (int u = 0; u < hdEnabled.length; u++) {
+            for (int u = 0; u < hdCount; u++) {
                 s.hdDisk[u] = hdDisk[u].getText();
-                s.hdConnected[u] = hdEnabled[u].isSelected();
+                s.hdFolder[u] = hdKind[u].getSelectedIndex() == 1;
                 s.hdReadOnly[u] = hdReadOnly[u].isSelected();
             }
             s.whdloadEnabled = whdEnabled.isSelected();
@@ -748,10 +945,11 @@ public final class ConfigDialog {
                 driveEnabled[i].setSelected(s.floppyConnected[i]);
                 driveReadOnly[i].setSelected(s.floppyReadOnly[i]);
             }
-            for (int u = 0; u < hdEnabled.length; u++) {
+            for (int u = 0; u < hdCount; u++) {
+                // The type first: changing it empties the path field.
+                hdKind[u].setSelectedIndex(s.hdFolder[u] ? 1 : 0);
                 hdDisk[u].setText(s.hdDisk[u] == null ? "" : s.hdDisk[u]);
                 hdDisk[u].setCaretPosition(0);
-                hdEnabled[u].setSelected(s.hdConnected[u]);
                 hdReadOnly[u].setSelected(s.hdReadOnly[u]);
             }
             whdEnabled.setSelected(s.whdloadEnabled);
@@ -812,7 +1010,8 @@ public final class ConfigDialog {
             boolean simple = simpleMode.getAsBoolean();
             // In Expert a CD32 Kickstart makes the machine a CD32: the extended ROM appears
             // under it, the CD32 section appears, and what the CD32 fixes or lacks goes
-            // away (processor, chipset, the three RAMs, floppy drives, hard disks, WHDLoad).
+            // away (processor, chipset, Chip and Slow RAM, floppy drives, hard disks,
+            // WHDLoad). Fast RAM stays: some discs need an expanded CD32.
             boolean cd32 = !simple && kickIsCd32.getAsBoolean();
             // In Expert a CDTV extended ROM makes the machine a CDTV, with the same rows gone.
             boolean cdtv = !simple && !cd32 && extIsCdtv.getAsBoolean();
@@ -828,10 +1027,14 @@ public final class ConfigDialog {
             // Outside Expert the emulator decides the hardware: the rows are not needed.
             setRowVisible(!simple && !cdMachine, chipLabel, chipCombo);
             setRowVisible(!simple && !cdMachine, slowLabel, slowCombo);
-            setRowVisible(!simple && (!cdMachine || a570), fastLabel, fastCombo);
+            setRowVisible(!simple && (!cdMachine || cd32 || a570), fastLabel, fastCombo);
+            setRowVisible(!simple && !cdMachine, rtgLabel, rtgRow);
+            boardApplies[0] = !cdMachine;
+            linkZorro.run();
             setRowVisible(!simple, videoLabel, videoModeCombo);
+            setRowVisible(!simple, presetRow);
             setRowVisible(!simple && !cdMachine, chipsetLabel, chipsetCombo);
-            setRowVisible(!simple && !cdMachine, cpuLabel, cpuCombo);
+            setRowVisible(!simple && (!cdMachine || cd32), cpuLabel, cpuCombo);
             // A single list instead of the three sections per media type.
             media.setVisible(simple);
             drives.setVisible(!simple && (!cdMachine || a570));
@@ -839,6 +1042,7 @@ public final class ConfigDialog {
             whd.setVisible(!simple && !cdMachine);
             // In Auto a CD disc goes in the list of drives like any other medium.
             cd32Panel.setVisible(cdMachine);
+            hostPanel.setVisible(!simple && !cdMachine);
             setSectionTitle(cd32Panel, Messages.t(cdtv ? "section.cdtv" : "section.cd32"));
             cdLabel.setText(Messages.t(cdtv ? "cdtv.disc" : "cd32.disc"));
             tip(cdtv ? "cdtv.disc" : "cd32.disc", cdLabel, cdDisc);
@@ -872,14 +1076,31 @@ public final class ConfigDialog {
         cdtvExt.getDocument().addDocumentListener(resync);
         a570Check.addActionListener(e -> syncAuto.run());
 
+        // Switching Expert off when the popup opened in Expert starts Auto from an empty list:
+        // the media of the machine configured by hand are not carried over and are ejected
+        // when the choice is applied (host folders, which Auto does not mount, keep their
+        // units). They come back if Expert is switched on again before anything is listed.
+        boolean openedInExpert = !config.autoEnabled();
+        MediaSet[] expertMedia = { null };
         expertCheck.addActionListener(e -> {
             if (simpleMode.getAsBoolean()) {
-                driveList.seed(classicMedia.get());
+                if (openedInExpert) {
+                    expertMedia[0] = classicMedia.get();
+                    leftExpert[0] = true;
+                    ksScanned[0].run();
+                    driveList.seed(new MediaSet());
+                } else {
+                    driveList.seed(classicMedia.get());
+                }
             } else {
                 // Switching Expert on brings back the system settings chosen by hand, left
                 // untouched in the file for as long as the machine configured itself; the
-                // media instead are those of the list.
-                applyToClassic.accept(driveList.toMediaState());
+                // media instead are those of the list, or the ones left behind if the list
+                // is still empty.
+                boolean back = leftExpert[0] && expertMedia[0] != null && !driveList.hasMedia();
+                applyToClassic.accept(back ? expertMedia[0] : driveList.toMediaState());
+                leftExpert[0] = false;
+                ksScanned[0].run();
                 selectKb(chipCombo, config.storedChipRamKb());
                 selectKb(slowCombo, config.storedSlowRamKb());
                 selectKb(fastCombo, config.storedFastRamKb());
@@ -972,20 +1193,6 @@ public final class ConfigDialog {
         styleDriveToolButton(shaderParamsBtn);
         shaderParamsBtn.setToolTipText(Messages.t("shaderParams.tooltip"));
 
-        // Enabled only with: OpenGL renderer, a real shader (not "none") AND the one
-        // currently applied (so the live preview of the parameters matches).
-        final String appliedShader = config.shader();
-        Runnable syncShaderTools = () -> {
-            boolean gl = rendererCombo.getSelectedItem() == RendererType.OPENGL;
-            shaderCombo.setEnabled(gl);
-            Object sel = shaderCombo.getSelectedItem();
-            boolean real = sel != null && !"none".equals(sel);
-            shaderParamsBtn.setEnabled(gl && real && sel.equals(appliedShader));
-        };
-        rendererCombo.addActionListener(e -> syncShaderTools.run());
-        shaderCombo.addActionListener(e -> syncShaderTools.run());
-        syncShaderTools.run();
-
         shaderParamsBtn.addActionListener(e -> {
             Object sel = shaderCombo.getSelectedItem();
             if (sel == null || "none".equals(sel)) return;
@@ -1003,7 +1210,58 @@ public final class ConfigDialog {
         shaderRow.setOpaque(false);
         shaderRow.add(shaderCombo, BorderLayout.CENTER);
         shaderRow.add(shaderParamsBtn, BorderLayout.EAST);
-        addRow(av, 1, "label.shader", shaderRow, null);
+        JLabel shaderLabel = addRow(av, 1, "label.shader", shaderRow, null);
+
+        // The row exists only with the OpenGL renderer. The "..." is enabled only for a real
+        // shader (not "none") that is also the one currently applied, so the live preview of
+        // the parameters matches.
+        final String appliedShader = config.shader();
+        Runnable syncShaderTools = () -> {
+            boolean gl = rendererCombo.getSelectedItem() == RendererType.OPENGL;
+            setRowVisible(gl, shaderLabel, shaderRow);
+            Object sel = shaderCombo.getSelectedItem();
+            boolean real = sel != null && !"none".equals(sel);
+            shaderParamsBtn.setEnabled(gl && real && sel.equals(appliedShader));
+        };
+        rendererCombo.addActionListener(e -> syncShaderTools.run());
+        shaderCombo.addActionListener(e -> syncShaderTools.run());
+        syncShaderTools.run();
+
+        // Shader of the graphics board's screen: the same as the chipset's, none, or a
+        // preset of its own. Only with the OpenGL renderer and a graphics board.
+        java.util.List<String> rtgShaderItems = new java.util.ArrayList<>();
+        rtgShaderItems.add(AmigaConfig.RTG_SHADER_SAME);
+        for (int i = 0; i < shaderCombo.getItemCount(); i++) rtgShaderItems.add(shaderCombo.getItemAt(i));
+        JComboBox<String> rtgShaderCombo = new JComboBox<>(rtgShaderItems.toArray(new String[0]));
+        String curRtgShader = config.rtgShader();
+        rtgShaderCombo.setSelectedItem(rtgShaderItems.contains(curRtgShader)
+                ? curRtgShader : AmigaConfig.RTG_SHADER_SAME);
+        rtgShaderCombo.setMaximumSize(dim(220, 26));
+        rtgShaderCombo.setMaximumRowCount(16);
+        javax.swing.ListCellRenderer<? super String> shaderNames = shaderCombo.getRenderer();
+        rtgShaderCombo.setRenderer(new DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value,
+                    int index, boolean isSelected, boolean cellHasFocus) {
+                if (AmigaConfig.RTG_SHADER_SAME.equals(value)) {
+                    super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                    setText(Messages.t("shader.rtg.same"));
+                    return this;
+                }
+                @SuppressWarnings("unchecked")
+                JList<String> l = (JList<String>) list;
+                return shaderNames.getListCellRendererComponent(l, (String) value, index,
+                        isSelected, cellHasFocus);
+            }
+        });
+        JLabel rtgShaderLabel = addRow(av, 2, "label.shader.rtg", rtgShaderCombo, null);
+        Runnable syncRtgShader = () -> setRowVisible(
+                rendererCombo.getSelectedItem() == RendererType.OPENGL
+                        && (Integer) rtgCombo.getSelectedItem() > 0,
+                rtgShaderLabel, rtgShaderCombo);
+        rendererCombo.addActionListener(e -> syncRtgShader.run());
+        rtgCombo.addActionListener(e -> syncRtgShader.run());
+        syncRtgShader.run();
 
         JComboBox<AmigaWindowMode> windowModeCombo = new JComboBox<>(AmigaWindowMode.values());
         windowModeCombo.setSelectedItem(config.windowMode());
@@ -1019,7 +1277,7 @@ public final class ConfigDialog {
                 return this;
             }
         });
-        addRow(av, 2, "label.windowMode", windowModeCombo, null);
+        addRow(av, 3, "label.windowMode", windowModeCombo, null);
 
         // Monitor to open the emulator on: indices 0..n-1 of the connected monitors (0 =
         // primary). The configured value stays selectable even if that monitor is not
@@ -1033,19 +1291,22 @@ public final class ConfigDialog {
                 new JComboBox<>(monitorItems.toArray(new Integer[0]));
         monitorCombo.setSelectedItem(selectedMonitor);
         monitorCombo.setMaximumSize(dim(220, 26));
-        addRow(av, 3, "label.monitor", monitorCombo, null);
+        JLabel monitorLabel = addRow(av, 4, "label.monitor", monitorCombo, null);
+        // With a single monitor connected there is nothing to choose: the row is hidden and
+        // the configured value is saved unchanged.
+        setRowVisible(monitorCount > 1, monitorLabel, monitorCombo);
 
         JSpinner scalingSpinner = new JSpinner(
                 new SpinnerNumberModel(config.integerScaling(), 1, null, 1));
         scalingSpinner.setPreferredSize(dim(56, 26));
+        JCheckBox overscanCheck = check(Messages.t("label.overscan"), config.overscanEnabled());
+        tip("label.overscan", overscanCheck);
         JPanel scalingWrap = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0));
         scalingWrap.setOpaque(false);
         scalingWrap.add(scalingSpinner);
-        addRow(av, 4, "label.integerScaling", scalingWrap, null);
-
-        JCheckBox overscanCheck = check(Messages.t("label.overscan"), config.overscanEnabled());
-        tip("label.overscan", overscanCheck);
-        addRow(av, 5, overscanCheck, null, null);
+        scalingWrap.add(javax.swing.Box.createHorizontalStrut(px(16)));
+        scalingWrap.add(overscanCheck);
+        addRow(av, 5, "label.integerScaling", scalingWrap, null);
 
         JSpinner soundSpinner = new JSpinner(
                 new SpinnerNumberModel(config.floppySoundVolume(), 0, 10, 1));
@@ -1148,6 +1409,12 @@ public final class ConfigDialog {
                 || (remotePlay != null && remotePlay.isGuest()) ? null
                 : MisterSection.build(config, mister,
                         title -> section(title, "mister", config), widgets(dialog, result));
+        // Section: CRT on a second output (docs/real-crt-native-plan.md). Windows only, and
+        // like the MiSTer's, not for a guest.
+        CrtSection.Built crtSection = crt == null || !CrtSection.applies()
+                || (remotePlay != null && remotePlay.isGuest()) ? null
+                : CrtSection.build(config, crt,
+                        title -> section(title, "crt", config), widgets(dialog, result));
 
         // -------------------------------------------------------------------
         // Scrollable content
@@ -1174,28 +1441,31 @@ public final class ConfigDialog {
             content.add(hds);
             content.add(whd);
             content.add(cd32Panel);
+            content.add(hostPanel);
         }
-        // The saved state comes after the media, after ALL of them, i.e. also after the
-        // three per-type sections that in Expert mode replace the single list: so it sits
-        // below the disks in both modes. It is the only section that sets nothing but acts on
-        // the running machine, and it follows the disk it belongs to.
+        // The game ports and Audio/Video follow the media, after ALL of them, i.e. also after
+        // the per-type sections that in Expert mode replace the single list. The game ports
+        // are there for the guest too, and that is the point: the port the host gave it is
+        // filled by the guest. It needs one of the two rows (the other is the host's and
+        // stays off), but without this section it would have no way to say it plays with a
+        // joystick, or with which keys. They are its own, read from its amiga.properties.
+        content.add(ports);
+        content.add(av);
+        // The saved state is the only section that sets nothing but acts on the running
+        // machine.
         if (!guestMode) {
             content.add(state);
             if (rewindPanel != null) content.add(rewindPanel);
         }
-        // The game ports are there for the guest too, and that is the point: the port the
-        // host gave it is filled by the guest. It needs one of the two rows (the other is the
-        // host's and stays off), but without this section it would have no way to say it
-        // plays with a joystick, or with which keys. They are its own, read from its
-        // amiga.properties.
-        content.add(ports);
         if (remotePlaySection != null) {
             content.add(remotePlaySection.panel());
         }
         if (misterSection != null) {
             content.add(misterSection.panel());
         }
-        content.add(av);
+        if (crtSection != null) {
+            content.add(crtSection.panel());
+        }
         content.add(gui);
         content.add(Box.createVerticalGlue());
 
@@ -1218,6 +1488,7 @@ public final class ConfigDialog {
         // -------------------------------------------------------------------
         JButton about      = button(Messages.t("button.about"), false);
         JButton screenshot = button(Messages.t("button.screenshot"), false);
+        JButton paste      = button(Messages.t("button.paste"), false);
         JButton softReset = button(Messages.t("button.softreset"), false);
         JButton restart   = button(Messages.t("button.restart"), false);
         JButton quit      = button(Messages.t("button.quit"), false);
@@ -1229,6 +1500,7 @@ public final class ConfigDialog {
         // deserves to know it before pressing.
         tip("button.about", about);
         tip("button.screenshot", screenshot);
+        tip("button.paste", paste);
         tip("button.softreset", softReset);
         tip("button.restart", restart);
         tip("button.quit", quit);
@@ -1278,7 +1550,34 @@ public final class ConfigDialog {
             }
             // The media come from the view the user has in front of them: the single list
             // with Expert off, the three per-type sections with Expert on.
-            (simpleMode.getAsBoolean() ? driveList.toMediaState() : classicMedia.get()).toConfig(cfg);
+            // The list of Auto mode holds images only: the host folders of the Expert rows,
+            // which Auto does not mount, keep their units.
+            MediaSet chosen = classicMedia.get();
+            if (simpleMode.getAsBoolean()) {
+                MediaSet list = driveList.toMediaState();
+                list.keepFoldersOf(chosen);
+                chosen = list;
+            }
+            chosen.toConfig(cfg);
+            // The Boot boxes are Expert rows: Auto leaves the stored priorities alone.
+            for (int i = 0; i < AmigaConfig.HD_SLOTS && !simpleMode.getAsBoolean(); i++) {
+                // A ticked box boots at priority 0, as a hard disk partition does; the
+                // priority set by hand in the configuration file is kept while it boots.
+                int pri = cfg.storedHdBootPriority(i);
+                if (!hdBoot[i].isSelected()) {
+                    pri = AmigaConfig.NO_BOOT;
+                } else if (pri == AmigaConfig.NO_BOOT) {
+                    pri = 0;
+                }
+                cfg.setHdBootPriority(i, pri);
+            }
+            // Expert rows: in Auto they are hidden, and what they hold stays as it was.
+            if (!simpleMode.getAsBoolean()) {
+                cfg.setCdromEnabled(cdromCheck.isSelected());
+                cfg.setRtgVramKb((Integer) rtgCombo.getSelectedItem());
+                cfg.setRtgMonitorInstall(rtgMonitorCheck.isSelected());
+                cfg.setCdromImage(cdromImage.getText().trim());
+            }
             cfg.setCd32ExtRomPath(cdExt.getText().trim());
             cfg.setCd32Keyboard(cdKeyboard.isSelected());
             cfg.setCdtvExtRomPath(cdtvExt.getText().trim());
@@ -1291,6 +1590,7 @@ public final class ConfigDialog {
             cfg.setMonitorIndex((Integer) monitorCombo.getSelectedItem());
             cfg.setRenderer((RendererType) rendererCombo.getSelectedItem());
             cfg.setShader((String) shaderCombo.getSelectedItem());
+            cfg.setRtgShader((String) rtgShaderCombo.getSelectedItem());
             cfg.setPortDevice(0, (PortDevice) port0Combo.getSelectedItem());
             cfg.setPortDevice(1, (PortDevice) port1Combo.getSelectedItem());
             cfg.setJoystickKeyMap(0, joyKeyMaps[0]);
@@ -1329,12 +1629,16 @@ public final class ConfigDialog {
         });
         quit.addActionListener(e -> { result[0] = Result.QUIT; dialog.dispose(); });
         cancel.addActionListener(e -> { result[0] = Result.CANCEL; dialog.dispose(); });
+        paste.addActionListener(e -> { result[0] = Result.PASTE_TEXT; dialog.dispose(); });
         ok.addActionListener(e -> {
             if (!hardwareOk.getAsBoolean()) return;
             // Applies the modified values to the AmigaConfig before closing.
             applyConfig.run();
             if (remotePlaySection != null) {
                 remotePlaySection.applyToConfig().run();
+            }
+            if (crtSection != null) {
+                crtSection.applyToConfig().run();
             }
             if (misterSection != null) {
                 misterSection.applyToConfig().run();
@@ -1348,30 +1652,50 @@ public final class ConfigDialog {
             dialog.dispose();
         });
 
+        // Two rows. The first holds the tools, on the left; the second the ways out of the
+        // popup: Quit on the left, the two resets in the middle, OK and Cancel on the right.
         JPanel buttons = new JPanel(new BorderLayout());
         buttons.setBackground(PANEL_BG);
         buttons.setBorder(pad(10, 16, 10, 16));
 
-        JPanel left = new JPanel();
+        JPanel tools = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        tools.setOpaque(false);
+        tools.add(about);
+        tools.add(screenshot);
+        // Typing needs a machine with a keyboard: a guest has none of its own.
+        if (!guestMode && hardware != null) {
+            tools.add(paste);
+        }
+
+        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT));
         left.setOpaque(false);
-        left.add(about);
-        left.add(screenshot);
+        left.add(quit);
+
         // "Reset" and "Restart" act on a machine, and a guest has none: the same reasons it
         // does not see the sections describing it. The screenshot it does have: it is taken
         // of the video it is watching, which is as much its own as anyone's.
+        JPanel center = new JPanel(new FlowLayout(FlowLayout.CENTER));
+        center.setOpaque(false);
         if (!guestMode) {
-            left.add(softReset);
-            left.add(restart);
+            center.add(softReset);
+            center.add(restart);
         }
-        left.add(quit);
 
-        JPanel right = new JPanel();
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT));
         right.setOpaque(false);
-        right.add(cancel);
         right.add(ok);
+        right.add(cancel);
 
-        buttons.add(left, BorderLayout.WEST);
-        buttons.add(right, BorderLayout.EAST);
+        // Three equal columns, so the middle group sits at the true centre of the bar
+        // whatever the widths of the two side groups.
+        JPanel exits = new JPanel(new java.awt.GridLayout(1, 3));
+        exits.setOpaque(false);
+        exits.add(left);
+        exits.add(center);
+        exits.add(right);
+
+        buttons.add(tools, BorderLayout.NORTH);
+        buttons.add(exits, BorderLayout.SOUTH);
 
         // -------------------------------------------------------------------
         // Assemblaggio finale
@@ -1390,6 +1714,10 @@ public final class ConfigDialog {
 
         dialog.pack();
         dialog.setMinimumSize(dim(560, 320));
+        // Wide enough at opening for every button of the Expert rows to be visible.
+        if (dialog.getWidth() < px(DEFAULT_WIDTH)) {
+            dialog.setSize(px(DEFAULT_WIDTH), dialog.getHeight());
+        }
         fitToScreen(dialog);
         dialog.setLocationRelativeTo(parent);
         prepareDialogFocus(dialog, ok);
@@ -1401,6 +1729,9 @@ public final class ConfigDialog {
         // opened.
         if (remotePlaySection != null) {
             remotePlaySection.dispose().run();
+        }
+        if (crtSection != null) {
+            crtSection.dispose().run();
         }
         if (misterSection != null) {
             misterSection.dispose().run();
@@ -2258,6 +2589,49 @@ public final class ConfigDialog {
         return l;
     }
 
+    /** Analysis of a Kickstart folder; an empty one when the path cannot be read. */
+    private static KickstartFolder.Result scanQuietly(String dir) {
+        try {
+            return KickstartFolder.scan(java.nio.file.Path.of(dir));
+        } catch (RuntimeException e) {
+            return KickstartFolder.scan(null);
+        }
+    }
+
+    /**
+     * The standard machines of the System section's preset buttons: processor, chipset,
+     * memory and the roles of the Kickstart folder their ROMs come from. Fast RAM is none
+     * and the video mode PAL for every one; the A500 has its 512 KB trapdoor expansion.
+     */
+    private enum MachinePreset {
+        A500("A500", CpuModel.M68000E, Chipset.OCS, 512, 512, KickstartFolder.Role.KS13, null),
+        A600("A600", CpuModel.M68000E, Chipset.ECS, 1024, 0, KickstartFolder.Role.KS205, null),
+        A1200("A1200", CpuModel.M68020, Chipset.AGA, 2048, 0, KickstartFolder.Role.KS31_A1200, null),
+        CDTV("CDTV", CpuModel.M68000E, Chipset.ECS, 1024, 0, KickstartFolder.Role.KS13,
+                KickstartFolder.Role.CDTV_EXT),
+        CD32("CD32", CpuModel.M68020, Chipset.AGA, 2048, 0, KickstartFolder.Role.CD32,
+                KickstartFolder.Role.CD32_EXT);
+
+        final String label;
+        final CpuModel cpu;
+        final Chipset chipset;
+        final int chipKb;
+        final int slowKb;
+        final KickstartFolder.Role kickstart;
+        final KickstartFolder.Role extRom;
+
+        MachinePreset(String label, CpuModel cpu, Chipset chipset, int chipKb, int slowKb,
+                KickstartFolder.Role kickstart, KickstartFolder.Role extRom) {
+            this.label = label;
+            this.cpu = cpu;
+            this.chipset = chipset;
+            this.chipKb = chipKb;
+            this.slowKb = slowKb;
+            this.kickstart = kickstart;
+            this.extRom = extRom;
+        }
+    }
+
     /** True if the analysis found a Kickstart for the socket of at least one machine. */
     private static boolean hasSocketKickstart(KickstartFolder.Result scan) {
         return scan != null && (scan.get(KickstartFolder.Role.KS13) != null
@@ -2307,6 +2681,33 @@ public final class ConfigDialog {
      * Auto mode's profiles come from {@code amiga.properties} and the user may have put an
      * unusual size there.
      */
+    /** The largest of {@code options} not above {@code max} (the first option if none is). */
+    private static int largestFitting(Integer[] options, int max) {
+        int best = options[0];
+        for (Integer o : options) {
+            if (o <= max && o > best) best = o;
+        }
+        return best;
+    }
+
+    /**
+     * Puts in {@code combo} the {@code options} not above {@code max}, plus {@code selected}
+     * (kept even when it is not a standard size), and selects it. The list is rebuilt only
+     * when it changes.
+     */
+    private static void setKbOptions(JComboBox<Integer> combo, Integer[] options, int max, int selected) {
+        java.util.List<Integer> items = new java.util.ArrayList<>();
+        for (Integer o : options) {
+            if (o <= max || o == selected) items.add(o);
+        }
+        if (!items.contains(selected)) items.add(selected);
+        items.sort(null);
+        boolean same = combo.getItemCount() == items.size();
+        for (int i = 0; same && i < items.size(); i++) same = combo.getItemAt(i).equals(items.get(i));
+        if (!same) combo.setModel(new javax.swing.DefaultComboBoxModel<>(items.toArray(new Integer[0])));
+        combo.setSelectedItem(selected);
+    }
+
     private static void selectKb(JComboBox<Integer> combo, int value) {
         for (int i = 0; i < combo.getItemCount(); i++) {
             if (combo.getItemAt(i) == value) {
@@ -2600,8 +3001,7 @@ public final class ConfigDialog {
                 add(path, state.floppyReadOnly[i]);
             }
             for (int u = 0; u < state.hdDisk.length; u++) {
-                String path = MediaSet.text(state.hdDisk[u]);
-                if (!path.isEmpty() && state.hdConnected[u]) add(path, state.hdReadOnly[u]);
+                if (state.isImageUnit(u)) add(MediaSet.text(state.hdDisk[u]), state.hdReadOnly[u]);
             }
             String whd = MediaSet.text(state.whdloadFile);
             if (state.whdloadEnabled && !whd.isEmpty()) add(whd, false);
@@ -2662,6 +3062,11 @@ public final class ConfigDialog {
 
         void setOnChange(Runnable onChange) {
             this.onChange = onChange;
+        }
+
+        /** True if the list holds any medium (an empty drive is not one). */
+        boolean hasMedia() {
+            return items.stream().anyMatch(item -> !isEmptyDrive(item));
         }
 
         /** True if the list holds a CD32 disc: the machine will be a CD32. */
@@ -2774,7 +3179,7 @@ public final class ConfigDialog {
             int nth = ordinal(index);
             String text = switch (items.get(index).kind) {
                 case FLOPPY -> Messages.t("drive.entry.floppy", nth);
-                case HARDDISK -> Messages.t(nth == 0 ? "drive.entry.hd.master" : "drive.entry.hd.slave");
+                case HARDDISK -> Messages.t("drive.entry.hd", nth + 1);
                 case WHDLOAD -> Messages.t("drive.entry.whdload");
                 case CD -> Messages.t("drive.entry.cd");
             };
@@ -2909,6 +3314,49 @@ public final class ConfigDialog {
                 items.add(item);
             }
             rebuild();
+        }
+    }
+
+    /** "New": a sheet with a folded corner and a plus sign. */
+    private static final class NewIcon implements Icon {
+        @Override
+        public int getIconWidth() {
+            return 16;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return 16;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                // The button's own text colour, as the glyph of the eject button next to it.
+                Color disabled = javax.swing.UIManager.getColor("Button.disabledText");
+                g2.setColor(c.isEnabled() ? c.getForeground()
+                        : disabled != null ? disabled : new Color(0x64, 0x68, 0x70));
+                g2.setStroke(new java.awt.BasicStroke(1.5f, java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                java.awt.geom.Path2D sheet = new java.awt.geom.Path2D.Float();
+                sheet.moveTo(x + 3, y + 1.5);
+                sheet.lineTo(x + 9.5, y + 1.5);
+                sheet.lineTo(x + 13, y + 5);
+                sheet.lineTo(x + 13, y + 14.5);
+                sheet.lineTo(x + 3, y + 14.5);
+                sheet.closePath();
+                g2.draw(sheet);
+                g2.draw(new java.awt.geom.Line2D.Float(x + 9.5f, y + 1.5f, x + 9.5f, y + 5f));
+                g2.draw(new java.awt.geom.Line2D.Float(x + 9.5f, y + 5f, x + 13f, y + 5f));
+                g2.setStroke(new java.awt.BasicStroke(2f, java.awt.BasicStroke.CAP_ROUND,
+                        java.awt.BasicStroke.JOIN_ROUND));
+                g2.draw(new java.awt.geom.Line2D.Float(x + 8f, y + 7f, x + 8f, y + 12f));
+                g2.draw(new java.awt.geom.Line2D.Float(x + 5.5f, y + 9.5f, x + 10.5f, y + 9.5f));
+            } finally {
+                g2.dispose();
+            }
         }
     }
 

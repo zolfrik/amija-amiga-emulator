@@ -109,6 +109,7 @@ public final class MisterInputApplier implements MisterInputTarget {
                 KeyBinding host = HidKeyMap.hostKey(usage);
                 JoystickAction a = host == null ? null : maps[p].actionFor(host);
                 // The MiSTer's keyboard drives no CD32 pad: those keys stay the Amiga's.
+                // Blue is the joystick's second button and is kept.
                 if (a != null && !a.isCd32()) {
                     keyActions[p][usage] = a;
                     joystickKey[usage] = true;
@@ -158,6 +159,7 @@ public final class MisterInputApplier implements MisterInputTarget {
         boolean left = false;
         boolean right = false;
         boolean fire = false;
+        boolean button2 = false;
         for (int usage = 0; usage < USAGES; usage++) {
             JoystickAction a = keyActions[p][usage];
             if (a == null || !held(keys, usage)) {
@@ -169,10 +171,12 @@ public final class MisterInputApplier implements MisterInputTarget {
                 case LEFT -> left = true;
                 case RIGHT -> right = true;
                 case FIRE -> fire = true;
+                case BLUE -> button2 = true;
                 default -> { }
             }
         }
-        applyJoystick(p, right ? 1 : left ? -1 : 0, down ? 1 : up ? -1 : 0, fire ? FIRE : 0);
+        applyJoystick(p, right ? 1 : left ? -1 : 0, down ? 1 : up ? -1 : 0,
+                (fire ? FIRE : 0) | (button2 ? BUTTON2 : 0));
     }
 
     private void applyJoystick(int p, int x, int y, int now) {

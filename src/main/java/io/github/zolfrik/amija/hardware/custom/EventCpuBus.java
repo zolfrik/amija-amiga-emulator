@@ -43,8 +43,8 @@ import io.github.zolfrik.amija.hardware.common.cpu.event.TimeBase;
  *       Chip RAM through a 32-bit path: a long word aligned to four bytes is one slot.</li>
  *   <li><b>CIA</b>: synchronised to the E clock: the wait to its sync phase and the four
  *       half colour clocks of the cycle start, the transfer, six more to its end.</li>
- *   <li><b>Fast</b> (ROM, Fast RAM, expansion space): no chipset involvement. A 68020
- *       spends three processor clocks, six for a long word not aligned to four bytes; a
+ *   <li><b>Fast</b> (ROM, Fast RAM, expansion space): no chipset involvement. A 68020 or
+ *       68030 spends three processor clocks, six for a long word not aligned to four bytes; a
  *       68000 or 68010 a bus cycle of four clocks.</li>
  * </ul>
  *
@@ -85,8 +85,9 @@ public final class EventCpuBus implements CpuBus {
 
     public EventCpuBus(AbstractAgnus agnus, CpuModel model) {
         this.agnus = agnus;
-        this.bus16 = model != CpuModel.M68020;
-        this.memCycle = bus16 ? 4 * TimeBase.CLOCK_7MHZ : 3 * TimeBase.CLOCK_14MHZ;
+        agnus.allowCiaSleep();
+        this.bus16 = !model.isAtLeast68020();
+        this.memCycle = bus16 ? 4 * TimeBase.CLOCK_7MHZ : 3 * model.clockUnits();
         final boolean chip32 = !bus16 && agnus.isAGA();
         final int slowPages = agnus.slowRamBytes() >>> 16;
         // The A1200 decoding leaves $A00000-$BEFFFF to nobody: an access there ends without
@@ -109,7 +110,7 @@ public final class EventCpuBus implements CpuBus {
         }
     }
 
-    /** The CRT that samples the video output at every master cycle. */
+    /** The CRT that samples the video output, where the beam has an action. */
     public void setVirtualCRT(VirtualCRT crt) {
         this.crt = crt;
     }
@@ -118,12 +119,21 @@ public final class EventCpuBus implements CpuBus {
     // Chipset stepping
     // ---------------------------------------------------------------------------------------
 
+    /** The CRT looks at the beam, and again at the next master cycle if it is waiting for one. */
+    private void sampleVideo() {
+        if (crt == null) return;
+        if (crt.tick()) agnus.lookAtNextCycle();
+        agnus.pollHostInput();      // a frame listener may have pressed a key
+    }
+
     private void master() {
+        // The second master cycle of a colour clock, most often inert: see
+        // AbstractAgnus.inertOddMasterCycle. The CRT then has nothing to sample either.
+        if (pendingResetLine < 0 && agnus.inertOddMasterCycle()) return;
         rising();
         agnus.chipFallingEdge();
         if (bus16) sampleIpl(cycles + HALF_CCK);
-        agnus.chipFallingEdgeEnd();
-        if (crt != null) crt.tick();
+        if (agnus.chipFallingEdgeEnd()) sampleVideo();
     }
 
     /**
@@ -150,8 +160,7 @@ public final class EventCpuBus implements CpuBus {
     private void finishCck() {
         agnus.chipFallingEdge();
         if (bus16) sampleIpl(cycles);
-        agnus.chipFallingEdgeEnd();
-        if (crt != null) crt.tick();
+        if (agnus.chipFallingEdgeEnd()) sampleVideo();
         master();
         rising();
         cycles += CCK;
@@ -165,7 +174,12 @@ public final class EventCpuBus implements CpuBus {
         finishCck();
     }
 
+    /**
+     * The IPL pins after the rising edge that starts a colour clock: a chip interrupt raised in
+     * it is on the pins at the boundary, where the processor may be sampling them.
+     */
     private void trackIpl() {
+        if (bus16) sampleIpl(cycles);
         final int ipl = agnus.eventIpl();
         if (ipl != lastIpl) {
             lastIpl = ipl;
@@ -180,6 +194,7 @@ public final class EventCpuBus implements CpuBus {
     public io.github.zolfrik.amija.common.ClockDriver driver(io.github.zolfrik.amija.hardware.common.cpu.event.EventCpu cpu) {
         return systemClocks -> {
             final long start = cycles;
+            agnus.pollHostInput();
             cpu.runUntil(start + (long) systemClocks * HALF_CCK);
             return (cycles - start) / HALF_CCK;
         };
@@ -212,8 +227,7 @@ public final class EventCpuBus implements CpuBus {
             agnus.chipFallingEdge();
             if (bus16) sampleIpl(cycles);
             final int v = agnus.eventTransfer(address, read, size, data);
-            agnus.chipFallingEdgeEnd();
-            if (crt != null) crt.tick();
+            if (agnus.chipFallingEdgeEnd()) sampleVideo();
             master();
             rising();
             cycles += CCK;
@@ -241,8 +255,7 @@ public final class EventCpuBus implements CpuBus {
             agnus.chipFallingEdge();
             final int hi = agnus.eventTransfer(address, read, 2, data >>> 16);
             final int lo = agnus.eventTransfer(address + 2, read, 2, data & 0xFFFF);
-            agnus.chipFallingEdgeEnd();
-            if (crt != null) crt.tick();
+            if (agnus.chipFallingEdgeEnd()) sampleVideo();
             master();
             rising();
             cycles += CCK;
@@ -319,7 +332,7 @@ public final class EventCpuBus implements CpuBus {
         java.util.Arrays.fill(iplTime, Long.MIN_VALUE / 4);
     }
 
-    /** Records the level of the IPL pins after a falling edge of the chipset, at {@code time}. */
+    /** Records the level of the IPL pins after an edge of the chipset, at {@code time}. */
     private void sampleIpl(long time) {
         final int v = agnus.eventIpl();
         if (v != iplLevel[iplHead]) {
@@ -348,10 +361,31 @@ public final class EventCpuBus implements CpuBus {
         return iplLate;
     }
 
+    /**
+     * The kind of memory at {@code address} (24 bits). With the ROM overlay on, the low two
+     * megabytes hold the Kickstart, not Chip RAM: they are reached like the ROM, without the
+     * chip bus.
+     */
+    private byte bankType(int address) {
+        final byte t = bank[address >>> 16];
+        if (address < 0x200000 && agnus.romOverlayOn()) return bus16 ? FAST16 : FAST32;
+        return t;
+    }
+
     @Override
     public boolean chipSlotTaken(int address) {
-        final byte t = bank[(address >>> 16) & 0xFF];
+        final byte t = bankType(address & 0xFFFFFF);
         return (t == CHIP16 || t == CHIP32) && agnus.eventSlotTaken();
+    }
+
+    @Override
+    public int cacheMode(int address) {
+        return agnus.cpuCacheMode(address);
+    }
+
+    @Override
+    public boolean burstCapable(int address) {
+        return bankType(address & 0xFFFFFF) == FAST32;
     }
 
     @Override
@@ -367,7 +401,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public int fetchLong(int address) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP32:
                 if ((address & 3) == 0) return chipAccessLong(address, true, 0);
                 // fall through: a misaligned long is two word slots
@@ -403,7 +437,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public int readByte(int address) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP16: case CHIP32: return chipAccess(address, true, 1, 0);
             case CIA: return ciaAccess(address, true, 1, 0);
             default: return fastAccess(address, true, 1, 0, memCycle);
@@ -413,7 +447,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public int readWord(int address) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP16: case CHIP32:
                 if ((address & 3) == 3) {
                     final int hi = chipAccess(address, true, 1, 0);
@@ -429,7 +463,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public int readLong(int address) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP32:
                 if ((address & 3) == 0) return chipAccessLong(address, true, 0);
                 // fall through: a misaligned long is two word slots
@@ -469,7 +503,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public void writeByte(int address, int value) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP16: case CHIP32: chipAccess(address, false, 1, value); break;
             case CIA: ciaAccess(address, false, 1, value); break;
             default: fastAccess(address, false, 1, value, memCycle); break;
@@ -479,7 +513,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public void writeWord(int address, int value) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP16: case CHIP32:
                 if ((address & 3) == 3) {
                     chipAccess(address, false, 1, value >> 8);
@@ -496,7 +530,7 @@ public final class EventCpuBus implements CpuBus {
     @Override
     public void writeLong(int address, int value) {
         address &= 0xFFFFFF;
-        switch (bank[address >>> 16]) {
+        switch (bankType(address)) {
             case CHIP32:
                 if ((address & 3) == 0) {
                     chipAccessLong(address, false, value);

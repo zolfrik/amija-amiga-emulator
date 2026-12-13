@@ -20,7 +20,9 @@
 
 package io.github.zolfrik.amija.net.mister;
 
+import io.github.zolfrik.amija.hardware.common.FrameSink;
 import io.github.zolfrik.amija.common.ExternalPacer;
+import io.github.zolfrik.amija.common.PhaseLock;
 import io.github.zolfrik.amija.display.FrameInfo;
 import io.github.zolfrik.amija.net.mister.GroovyClient.AckAt;
 import io.github.zolfrik.amija.net.mister.GroovyProtocol.Ack;
@@ -76,7 +78,7 @@ import java.util.concurrent.locks.LockSupport;
  * while the audio option of its menu is on, which every ACK reports: {@link #audioActive()}
  * is what tells the local sound card to fall silent or to play.
  */
-public final class MisterOutput implements ExternalPacer {
+public final class MisterOutput implements ExternalPacer, FrameSink {
 
     /** A full frame is sent at least this often per field, so a lost datagram heals. */
     public static final int KEYFRAME_INTERVAL = 100;
@@ -124,14 +126,8 @@ public final class MisterOutput implements ExternalPacer {
     static final double SAFETY_MS = 3.0;
     /** How long before its window opens a frame should be ready. Covers its encoding. */
     static final double READY_LEAD_MS = 6.0;
-    /** Speed change per frame of readiness error. */
-    static final double KP = 0.05;
-    /** Integral gain, per frame and frame of readiness error. */
-    static final double KI = 0.002;
-    static final double SPEED_MIN = 0.95;
-    static final double SPEED_MAX = 1.05;
-    private static final double INTEGRAL_MAX = 0.03;
-    private static final double INTEGRATE_BELOW_FRAMES = 0.3;
+    /** The phase lock on readiness: the gains validated on the tube, shared with the CRT. */
+    static final PhaseLock.Gains GAINS = PhaseLock.DISPLAY_GAINS;
     /**
      * How far a blit's number may run ahead of the frame the MiSTer is showing when it
      * arrives.
@@ -251,7 +247,7 @@ public final class MisterOutput implements ExternalPacer {
     // While the MiSTer applies a new modeline its video generator stops for some frames and
     // the compressed frames that arrive meanwhile are lost: a delta must not be built on
     // them. Full frames are sent until the ACKs show the generator running again.
-    private double integral;
+    private final PhaseLock lock = new PhaseLock(GAINS);
     private volatile double speed = DETACHED;
     private volatile double phaseErrorFrames;
     private volatile long resyncs;
@@ -410,6 +406,7 @@ public final class MisterOutput implements ExternalPacer {
      * Applies the controls plugged into the MiSTer. <b>Emulation thread, once per frame.</b>
      * Without a session nothing is reported any more, so what was held is released.
      */
+    @Override
     public void applyPendingInput() {
         MisterInputTarget target = inputTarget;
         if (target == null) {
@@ -467,6 +464,7 @@ public final class MisterOutput implements ExternalPacer {
      * @param raw      the raw raster, {@code rawWidth} pixels per line, {@code 0xRRGGBB}
      * @param ntsc     whether the beam ran an NTSC frame
      */
+    @Override
     public void submitFrame(int[] raw, int rawWidth, FrameInfo info, boolean ntsc) {
         if (!running) {
             return;
@@ -692,7 +690,7 @@ public final class MisterOutput implements ExternalPacer {
         client = null;
         connected = false;
         speed = DETACHED;
-        integral = 0;
+        lock.reset();
         prepared = false;
         if (c != null) {
             try {
@@ -852,7 +850,7 @@ public final class MisterOutput implements ExternalPacer {
                 // the MiSTer shows the previous picture again.
                 n = firstOpenNumber(f.readyNs, f.evenField);
                 resyncs++;
-                speed = clamp(1 + integral, SPEED_MIN, SPEED_MAX);
+                speed = lock.coast();
             } else {
                 updatePacer(gateNs(n) - f.readyNs);
             }
@@ -870,12 +868,7 @@ public final class MisterOutput implements ExternalPacer {
         double period = modeline.blitPeriodNs();
         double e = (READY_LEAD_MS * 1e6 - earlyNs) / period;
         phaseErrorFrames = e;
-        // The integral learns the steady ratio between the two clocks; it is fed only near
-        // the lock, so a transient (start, a stall) does not wind it up.
-        if (Math.abs(e) < INTEGRATE_BELOW_FRAMES) {
-            integral = clamp(integral + KI * e, -INTEGRAL_MAX, INTEGRAL_MAX);
-        }
-        speed = clamp(1 + integral + KP * e, SPEED_MIN, SPEED_MAX);
+        speed = lock.update(e);
     }
 
     private void encode(Frame f, GroovyModeline m, RgbMode rgb) {
@@ -1088,10 +1081,6 @@ public final class MisterOutput implements ExternalPacer {
         audioPadded += frames - real;
     }
 
-    private static double clamp(double v, double lo, double hi) {
-        return Math.max(lo, Math.min(hi, v));
-    }
-
     /** Emulation speed the MiSTer asks for, or {@link #DETACHED}. Any thread. */
     @Override
     public double speed() {
@@ -1120,7 +1109,7 @@ public final class MisterOutput implements ExternalPacer {
             lastHeardNs = at.nanos();
             lastAck = a;
             if (speed == DETACHED && !switching) {
-                speed = clamp(1 + integral, SPEED_MIN, SPEED_MAX);
+                speed = lock.coast();
             }
             parityAck = a;
             sampleOrigin(a);
@@ -1202,7 +1191,7 @@ public final class MisterOutput implements ExternalPacer {
         if (originCount > 0) {
             // The beam is known: the first blit of the new mode goes out in its window.
             lastAckNs = lastHeardNs;
-            speed = clamp(1 + integral, SPEED_MIN, SPEED_MAX);
+            speed = lock.coast();
         }
     }
 

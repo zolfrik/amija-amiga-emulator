@@ -75,7 +75,7 @@ final class MisterSection {
         // travel.
         JCheckBox expertCheck = widgets.check(Messages.t("mister.expert.on"),
                 "true".equalsIgnoreCase(nullToEmpty(config.misterValue("expert"))));
-        widgets.addRow(panel, 0, "label.mister.expert", expertCheck, null);
+        widgets.addCheckRow(panel, 0, "label.mister.expert", expertCheck);
 
         // The address field and its Search button share the field column, so together they
         // are as wide as the fields of the other rows.
@@ -104,9 +104,13 @@ final class MisterSection {
         JSpinner leadSpinner = spinner(intValue(config, "audiolead",
                 MisterSettings.AUDIO_LEAD_DEFAULT_MS), MisterSettings.AUDIO_LEAD_MIN_MS,
                 MisterSettings.AUDIO_LEAD_MAX_MS);
-        JPanel leadPanel = wrap(leadSpinner);
-        JLabel audioLabel = widgets.addRow(panel, 5, "label.mister.audio", audioCheck,
-                leadPanel);
+        // The check box and the spinner share the field column: the spinner ends where the
+        // drop-downs of the other rows end.
+        JPanel leadPanel = new JPanel(new BorderLayout(6, 0));
+        leadPanel.setOpaque(false);
+        leadPanel.add(audioCheck, BorderLayout.CENTER);
+        leadPanel.add(leadSpinner, BorderLayout.EAST);
+        JLabel audioLabel = widgets.addRow(panel, 5, "label.mister.audio", leadPanel, null);
 
         JSpinner hShift = spinner(intValue(config, "hshift", 0),
                 -GroovyModeline.Geometry.H_SHIFT_MAX, GroovyModeline.Geometry.H_SHIFT_MAX);
@@ -130,8 +134,7 @@ final class MisterSection {
         widgets.addRow(panel, 9, "label.mister.output", startButton, null);
 
         List<JComponent> expertRows = List.of(colorLabel, colorCombo, compressionLabel,
-                compressionCombo, audioLabel, audioCheck, leadPanel, positionLabel,
-                positionPanel);
+                compressionCombo, audioLabel, leadPanel, positionLabel, positionPanel);
 
         // addRow puts the tooltip only on the label and the field of a row.
         widgets.tip("button.mister.search", searchButton);

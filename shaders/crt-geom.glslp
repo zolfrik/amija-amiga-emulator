@@ -2,3 +2,8 @@ shaders = 1
 
 shader0 = shaders/crt-geom.glsl
 filter_linear0 = false
+
+# AmiJa change: graphics board screens are progressive, so no interlacing simulation
+# at 400 lines and up.
+# The Amiga picture reaches the shader at native height (under 300 lines), where it never applied.
+interlace_detect = "0.0"
