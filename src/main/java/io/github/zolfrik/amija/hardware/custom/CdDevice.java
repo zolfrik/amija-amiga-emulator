@@ -875,13 +875,15 @@ public final class CdDevice {
     }
 
     /**
-     * Restores the state; a disc other than the one in the drive is opened again, with a
-     * player of its own (a play that was running does not resume).
+     * Restores the state; a disc other than the one in the drive is opened again. The player
+     * starts afresh, since the instants it kept belong to the clock of the machine left behind
+     * (a play that was running does not resume).
      */
     void readState(DataInputStream in) throws IOException {
         String path = in.readUTF();
         if ("\0".equals(path)) path = null;
         if (!java.util.Objects.equals(path, discPath)) openDisc(path);
+        else if (player != null) player.reset();
         base = in.readInt();
         changeCount = in.readInt();
         motor = in.readBoolean();
@@ -901,7 +903,7 @@ public final class CdDevice {
 
     /** Back to power-on: the disc stays, nothing else does. */
     void reset() {
-        if (player != null) player.stop();
+        if (player != null) player.reset();
         base = 0;
         motor = false;
         unitAttention = false;

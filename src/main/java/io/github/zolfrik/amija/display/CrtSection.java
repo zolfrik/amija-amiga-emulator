@@ -178,7 +178,7 @@ final class CrtSection {
         widgets.addRow(panel, 6, "label.crt.output", startButton, null);
 
         List<JComponent> fixedWhileRunning = List.of(monitorCombo, factorCombo, laceCheck,
-                installButton, uninstallButton);
+                installButton);
 
         Runnable applyToConfig = () -> {
             Monitor m = (Monitor) monitorCombo.getSelectedItem();
@@ -201,18 +201,23 @@ final class CrtSection {
         vShift.addChangeListener(geometry);
 
         boolean[] busy = {false};
+        // Uninstall is offered only when there is something of AmiJa's to take away.
+        boolean[] removable = {false};
         Runnable sync = () -> {
             boolean running = control.isCrtRunning();
             startButton.setText(Messages.t(running ? "button.crt.stop" : "button.crt.start"));
             for (JComponent c : fixedWhileRunning) {
                 c.setEnabled(!running && !busy[0]);
             }
+            uninstallButton.setEnabled(!running && !busy[0] && removable[0]);
             startButton.setEnabled(!busy[0]);
             statusField.setText(control.crtStatus());
         };
 
         Runnable readModes = () -> {
             Monitor m = (Monitor) monitorCombo.getSelectedItem();
+            removable[0] = false;
+            sync.run();
             if (m == null) {
                 modesField.setText(Messages.t("msg.crt.nomonitor"));
                 return;
@@ -223,9 +228,12 @@ final class CrtSection {
             }
             modesField.setText(Messages.t("msg.crt.modes.reading"));
             new SwingWorker<String, Void>() {
+                private volatile boolean found;
+
                 @Override
                 protected String doInBackground() throws Exception {
                     WindowsCrtInstall.State s = WindowsCrtInstall.read(m.instance());
+                    found = s.removable();
                     CrtDisplays.Output o = displays.outputOf(m.instance());
                     return modesText(s, o == null ? null
                             : WindowsDisplays.adapterId(o.deviceName()));
@@ -233,11 +241,17 @@ final class CrtSection {
 
                 @Override
                 protected void done() {
+                    if (monitorCombo.getSelectedItem() != m) {
+                        return;   // another monitor was chosen meanwhile, with a read of its own
+                    }
                     try {
                         modesField.setText(get());
+                        removable[0] = found;
                     } catch (Exception e) {
                         modesField.setText(Messages.t("msg.crt.modes.unknown"));
+                        removable[0] = true;   // not known: the script checks by itself
                     }
+                    sync.run();
                 }
             }.execute();
         };

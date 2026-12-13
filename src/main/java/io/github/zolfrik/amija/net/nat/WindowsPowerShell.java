@@ -61,11 +61,22 @@ public final class WindowsPowerShell {
      */
     public static String run(String script, long timeoutSeconds)
             throws IOException, InterruptedException {
+        return run(script, timeoutSeconds, java.util.Map.of());
+    }
+
+    /**
+     * {@link #run(String, long)} with environment variables added for the script: a long text
+     * goes there rather than in the script, whose encoding takes 2.7 characters for each of
+     * its own out of the 32,767 a Windows command line can hold.
+     */
+    public static String run(String script, long timeoutSeconds,
+            java.util.Map<String, String> environment) throws IOException, InterruptedException {
         // -EncodedCommand: the script reaches PowerShell as is, with no command-line parsing.
-        Process p = new ProcessBuilder(WindowsFirewall.powershell().toString(), "-NoProfile",
+        ProcessBuilder builder = new ProcessBuilder(WindowsFirewall.powershell().toString(), "-NoProfile",
                 "-NonInteractive", "-EncodedCommand", encode(script))
-                .redirectErrorStream(true)
-                .start();
+                .redirectErrorStream(true);
+        builder.environment().putAll(environment);
+        Process p = builder.start();
         p.getOutputStream().close();
         // The output is drained on its own thread, so a process that never ends cannot hold
         // this one past the timeout.

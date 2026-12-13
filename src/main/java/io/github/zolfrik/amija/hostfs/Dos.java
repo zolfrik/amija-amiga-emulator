@@ -111,6 +111,9 @@ public final class Dos {
 
     public static final int SHARED_LOCK = -2;
     public static final int EXCLUSIVE_LOCK = -1;
+    /** ACTION_CHANGE_MODE: what the object is, a lock or a file handle. */
+    public static final int CHANGE_LOCK = 0;
+    public static final int CHANGE_FH = 1;
 
     public static final int ID_WRITE_PROTECTED = 80;
     public static final int ID_NO_DISK_PRESENT = -1;

@@ -86,6 +86,11 @@ public final class WindowsCrtInstall {
             return edid != null && Edid.isAmija(edid);
         }
 
+        /** True when uninstalling has something to take away or to put back. */
+        public boolean removable() {
+            return edidInstalled() || foreignEdidKept || !tableModes.isEmpty() || intelInstalled;
+        }
+
         /** True when an override is there that AmiJa did not write. */
         public boolean foreignEdid() {
             return edid != null && !Edid.isAmija(edid);
@@ -233,8 +238,9 @@ public final class WindowsCrtInstall {
 
     /**
      * Lines that set $ek (the override) and $bk (the copy of a foreign one) for the instance
-     * under {@code root}, and define Read-AmijaEdid (an EDID key's blocks as bytes) and
-     * Copy-AmijaEdid (one EDID key's blocks into a new key).
+     * under {@code root}, and define Read-AmijaEdid (an EDID key's blocks as bytes),
+     * Test-AmijaEdid (whether AmiJa wrote that EDID) and Copy-AmijaEdid (one EDID key's blocks
+     * into a new key).
      */
     private static String edidKey(String root) {
         return "$dp=" + WindowsPowerShell.literal(root) + " + '\\' + $inst + "
@@ -243,6 +249,9 @@ public final class WindowsCrtInstall {
                 + "function Read-AmijaEdid($k) { $v=Get-ItemProperty $k; $b=@();"
                 + "for ($i=0; $v.PSObject.Properties[\"$i\"]; $i++) { $b += [byte[]]$v.\"$i\" };"
                 + "return ,([byte[]]$b) };"
+                + "function Test-AmijaEdid($k) { $b=Read-AmijaEdid $k; if ($b.Length -lt 12) "
+                + "{ return $false }; return ((($b[8..11] | ForEach-Object { $_.ToString('x2') }) "
+                + "-join '') -eq " + WindowsPowerShell.literal(ownId()) + ") };"
                 + "function Copy-AmijaEdid($from, $to) { $b=Read-AmijaEdid $from;"
                 + "New-Item $to -Force | Out-Null;"
                 + "for ($i=0; $i -lt $b.Length/128; $i++) { New-ItemProperty $to -Name \"$i\" "
@@ -273,6 +282,15 @@ public final class WindowsCrtInstall {
                 + "'INTELDTD=True' } }";
     }
 
+    /** Lines that write $hex back as the driver's mode list; an empty list has no value. */
+    private static String writeList() {
+        return "if ($hex) { $bytes=[byte[]](0..($hex.Length/2-1) | ForEach-Object { "
+                + "[Convert]::ToByte($hex.Substring($_*2,2),16) });"
+                + "Set-ItemProperty $ck -Name " + CrtEmudriverTable.LIST_VALUE
+                + " -Value $bytes -Type Binary } else { Remove-ItemProperty $ck -Name "
+                + CrtEmudriverTable.LIST_VALUE + " -ErrorAction SilentlyContinue };";
+    }
+
     static String installScript(String instance, String root, byte[] edid,
             List<CrtModeline> modes) {
         StringBuilder entries = new StringBuilder("@(");
@@ -297,10 +315,7 @@ public final class WindowsCrtInstall {
                 + "$edid=[Convert]::FromBase64String("
                 + WindowsPowerShell.literal(Base64.getEncoder().encodeToString(edid)) + ");"
                 // An override that is not AmiJa's is kept, replacing an older copy.
-                + "if (Test-Path $ek) { $old=Read-AmijaEdid $ek; $id='';"
-                + "if ($old.Length -ge 12) { $id=(($old[8..11] | ForEach-Object { "
-                + "$_.ToString('x2') }) -join '') };"
-                + "if ($id -ne " + WindowsPowerShell.literal(ownId()) + ") {"
+                + "if (Test-Path $ek) { if (-not (Test-AmijaEdid $ek)) {"
                 + "if (Test-Path $bk) { Remove-Item $bk -Recurse -Force };"
                 + "Copy-AmijaEdid $ek $bk };"
                 + "Remove-Item $ek -Recurse -Force };"
@@ -321,10 +336,7 @@ public final class WindowsCrtInstall {
                 + "$have=$false; for ($j=0; $j -lt $hex.Length; $j+=16) {"
                 + "if ($hex.Substring($j,16) -eq $e[2]) { $have=$true } };"
                 + "if (-not $have) { $hex += $e[2] } } };"
-                + "$bytes=[byte[]](0..($hex.Length/2-1) | ForEach-Object { "
-                + "[Convert]::ToByte($hex.Substring($_*2,2),16) });"
-                + "Set-ItemProperty $ck -Name " + CrtEmudriverTable.LIST_VALUE
-                + " -Value $bytes -Type Binary;"
+                + writeList()
                 + "New-ItemProperty $ck -Name " + ADDED_VALUE + " -PropertyType MultiString "
                 + "-Value ([string[]]$added) -Force | Out-Null } };"
                 // Intel drivers with a custom mode table: every mode, after the user's own.
@@ -335,8 +347,11 @@ public final class WindowsCrtInstall {
 
     static String uninstallScript(String instance, String root) {
         return "$ErrorActionPreference='Stop';" + QUIET + driverKey(instance) + edidKey(root)
-                + "if (Test-Path $ek) { Remove-Item $ek -Recurse -Force };"
-                + "if (Test-Path $bk) { Copy-AmijaEdid $bk $ek; Remove-Item $bk -Recurse -Force };"
+                // An override another program wrote since stays, and is newer than the copy.
+                + "if ((Test-Path $ek) -and (Test-AmijaEdid $ek)) { "
+                + "Remove-Item $ek -Recurse -Force };"
+                + "if (Test-Path $bk) { if (-not (Test-Path $ek)) { Copy-AmijaEdid $bk $ek };"
+                + "Remove-Item $bk -Recurse -Force };"
                 + "if ($ck) { $p=Get-ItemProperty $ck; $added=@(@($p." + ADDED_VALUE
                 + ") | Where-Object { $_ });"
                 + "if ($added.Count -gt 0) {"
@@ -346,26 +361,35 @@ public final class WindowsCrtInstall {
                 + "Remove-ItemProperty $ck -Name $n -ErrorAction SilentlyContinue;"
                 + "$kept=''; for ($j=0; $j -lt $hex.Length; $j+=16) { $c=$hex.Substring($j,16);"
                 + "if ($c -ne $entry) { $kept += $c } }; $hex=$kept };"
-                + "$bytes=[byte[]](0..($hex.Length/2-1) | ForEach-Object { "
-                + "[Convert]::ToByte($hex.Substring($_*2,2),16) });"
-                + "Set-ItemProperty $ck -Name " + CrtEmudriverTable.LIST_VALUE
-                + " -Value $bytes -Type Binary;"
+                + writeList()
                 + "Remove-ItemProperty $ck -Name " + ADDED_VALUE + " } };"
                 + IntelDtdTable.functions()
                 + "foreach ($dk in (Get-AmijaDtdKeys $ck $parent)) { Uninstall-AmijaDtd $dk }";
     }
 
+    /** The environment variable that carries the encoded inner script to the outer one. */
+    private static final String INNER_VARIABLE = "AMIJA_ELEVATED_SCRIPT";
+
     /** Runs {@code inner} elevated; true when it ran and printed no error. */
     private static boolean elevated(String inner) throws InterruptedException {
+        return launch(inner, "-Verb RunAs ");
+    }
+
+    /**
+     * Runs {@code inner} in a PowerShell of its own, started by another one with {@code verb}
+     * as Start-Process takes it; true when it ran and printed no error.
+     */
+    static boolean launch(String inner, String verb) throws InterruptedException {
         String wrapped = "try { " + inner + "; exit 0 } catch { exit 1 }";
         String script = "$ErrorActionPreference='Stop';"
                 + "try { $pr=Start-Process -FilePath "
                 + WindowsPowerShell.literal(WindowsPowerShell.executable().toString())
-                + " -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile',"
-                + "'-EncodedCommand'," + WindowsPowerShell.literal(WindowsPowerShell.encode(wrapped))
+                + " " + verb + "-Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile',"
+                + "'-EncodedCommand',$env:" + INNER_VARIABLE
                 + "); if ($pr.ExitCode -eq 0) { 'DONE' } else { 'FAILED' } } catch { 'CANCELLED' }";
         try {
-            return WindowsPowerShell.run(script, WRITE_TIMEOUT_SECONDS).contains("DONE");
+            return WindowsPowerShell.run(script, WRITE_TIMEOUT_SECONDS, java.util.Map.of(
+                    INNER_VARIABLE, WindowsPowerShell.encode(wrapped))).contains("DONE");
         } catch (IOException e) {
             return false;
         }

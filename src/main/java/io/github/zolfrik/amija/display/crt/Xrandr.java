@@ -119,6 +119,7 @@ final class Xrandr {
     private static final MethodHandle DELETE_OUTPUT_MODE;
     private static final MethodHandle SET_CRTC_CONFIG;
     private static final MethodHandle SET_SCREEN_SIZE;
+    private static final MethodHandle GET_GEOMETRY;
     private static final MethodHandle GET_SCREEN_SIZE_RANGE;
     private static final MemorySegment RECORDING_HANDLER;
 
@@ -127,7 +128,7 @@ final class Xrandr {
 
     static {
         boolean ok = false;
-        MethodHandle[] h = new MethodHandle[24];
+        MethodHandle[] h = new MethodHandle[25];
         MemorySegment handler = MemorySegment.NULL;
         try {
             Linker linker = Linker.nativeLinker();
@@ -186,6 +187,8 @@ final class Xrandr {
                     FunctionDescriptor.ofVoid(a, l, i, i, i, i));
             h[23] = linker.downcallHandle(xrr.find("XRRGetScreenSizeRange").orElseThrow(),
                     FunctionDescriptor.of(i, a, l, a, a, a, a));
+            h[24] = linker.downcallHandle(x11.find("XGetGeometry").orElseThrow(),
+                    FunctionDescriptor.of(i, a, l, a, a, a, a, a, a, a));
             MethodHandle record = MethodHandles.lookup().findStatic(Xrandr.class,
                     "recordError", MethodType.methodType(int.class, MemorySegment.class,
                             MemorySegment.class));
@@ -223,6 +226,7 @@ final class Xrandr {
         SET_CRTC_CONFIG = h[21];
         SET_SCREEN_SIZE = h[22];
         GET_SCREEN_SIZE_RANGE = h[23];
+        GET_GEOMETRY = h[24];
         RECORDING_HANDLER = handler;
     }
 
@@ -279,13 +283,30 @@ final class Xrandr {
         return (long) DEFAULT_ROOT.invokeExact(dpy);
     }
 
-    /** Width, height, millimetres wide and high of the default screen. */
-    static int[] screenSize(MemorySegment dpy) throws Throwable {
+    /**
+     * Width, height, millimetres wide and high of the default screen now. The size is the root
+     * window's, asked of the server: the library's own copy is the one of when the connection
+     * opened. The millimetres follow from it, at the dots per millimetre of that moment.
+     */
+    static int[] screenSize(MemorySegment dpy, long root) throws Throwable {
         int screen = (int) DEFAULT_SCREEN.invokeExact(dpy);
-        return new int[]{(int) DISPLAY_WIDTH.invokeExact(dpy, screen),
-                (int) DISPLAY_HEIGHT.invokeExact(dpy, screen),
-                (int) DISPLAY_WIDTH_MM.invokeExact(dpy, screen),
-                (int) DISPLAY_HEIGHT_MM.invokeExact(dpy, screen)};
+        int w0 = (int) DISPLAY_WIDTH.invokeExact(dpy, screen);
+        int h0 = (int) DISPLAY_HEIGHT.invokeExact(dpy, screen);
+        int mmw = (int) DISPLAY_WIDTH_MM.invokeExact(dpy, screen);
+        int mmh = (int) DISPLAY_HEIGHT_MM.invokeExact(dpy, screen);
+        try (Arena arena = Arena.ofConfined()) {
+            // Root window (8 bytes), then x, y, width, height, border and depth.
+            MemorySegment v = arena.allocate(32, 8);
+            int ok = (int) GET_GEOMETRY.invokeExact(dpy, root, v, v.asSlice(8), v.asSlice(12),
+                    v.asSlice(16), v.asSlice(20), v.asSlice(24), v.asSlice(28));
+            if (ok == 0) {
+                throw new IllegalStateException("no root window geometry");
+            }
+            int w = v.get(ValueLayout.JAVA_INT, 16);
+            int h = v.get(ValueLayout.JAVA_INT, 20);
+            return new int[]{w, h, X11CrtDisplays.scaleMm(mmw, w0, w),
+                    X11CrtDisplays.scaleMm(mmh, h0, h)};
+        }
     }
 
     /** Largest screen the server allows: width, height; {@code null} if it does not say. */

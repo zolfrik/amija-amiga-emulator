@@ -283,59 +283,121 @@ public final class RtgBoard {
     }
 
     /**
-     * Converts the visible picture to $RRGGBB pixels, {@code width} by {@code height}, rows
-     * {@code stride} apart in {@code out}. Pixels outside the video memory are black.
+     * What the board shows at one instant, copied so that another thread can convert it while
+     * the Amiga changes screen. The video memory is not part of it and is read live.
      */
+    public static final class Picture {
+        private boolean shown;
+        private boolean displayOn;
+        private int format;
+        private int width;
+        private int height;
+        private int bytesPerRow;
+        private int base;
+        private final int[] palette = new int[256];
+        private boolean spriteOn;
+        private int spriteX;
+        private int spriteY;
+        private int spriteW;
+        private int spriteH;
+        private final byte[] spriteData = new byte[SPRITE_MAX * SPRITE_MAX];
+        private final int[] spriteColors = new int[4];
+        private byte[] vram;
+
+        /** True when the board's picture is on screen and not empty. */
+        public boolean shown() { return shown; }
+        public int width() { return width; }
+        public int height() { return height; }
+
+        /** Forgets the picture: {@link #shown()} is false. */
+        public void clear() {
+            shown = false;
+            vram = null;
+        }
+
+        /**
+         * Converts the visible picture to $RRGGBB pixels, {@code width} by {@code height}, rows
+         * {@code stride} apart in {@code out}. Pixels outside the video memory are black.
+         */
+        public void render(int[] out, int stride) {
+            if (!displayOn) {
+                for (int y = 0; y < height; y++) java.util.Arrays.fill(out, y * stride, y * stride + width, 0);
+                return;
+            }
+            int bpp = bytesPerPixel(format);
+            for (int y = 0; y < height; y++) {
+                int src = base + y * bytesPerRow;
+                int dst = y * stride;
+                for (int x = 0; x < width; x++, src += bpp) {
+                    out[dst + x] = (src >= 0 && src + bpp <= vram.length) ? pixel(src) : 0;
+                }
+            }
+            if (spriteOn) drawSprite(out, stride);
+        }
+
+        private void drawSprite(int[] out, int stride) {
+            for (int y = 0; y < spriteH; y++) {
+                int sy = spriteY + y;
+                if (sy < 0 || sy >= height) continue;
+                for (int x = 0; x < spriteW; x++) {
+                    int sx = spriteX + x;
+                    int v = spriteData[y * SPRITE_MAX + x];
+                    if (v != 0 && sx >= 0 && sx < width) out[sy * stride + sx] = spriteColors[v];
+                }
+            }
+        }
+
+        private int b(int i) {
+            return vram[i] & 0xFF;
+        }
+
+        private int pixel(int i) {
+            return switch (format) {
+                case RGBFB_CLUT -> palette[b(i)];
+                case RGBFB_R8G8B8 -> rgb(b(i), b(i + 1), b(i + 2));
+                case RGBFB_B8G8R8 -> rgb(b(i + 2), b(i + 1), b(i));
+                case RGBFB_A8R8G8B8 -> rgb(b(i + 1), b(i + 2), b(i + 3));
+                case RGBFB_A8B8G8R8 -> rgb(b(i + 3), b(i + 2), b(i + 1));
+                case RGBFB_R8G8B8A8 -> rgb(b(i), b(i + 1), b(i + 2));
+                case RGBFB_B8G8R8A8 -> rgb(b(i + 2), b(i + 1), b(i));
+                case RGBFB_R5G6B5 -> rgb565((b(i) << 8) | b(i + 1));
+                case RGBFB_R5G6B5PC -> rgb565((b(i + 1) << 8) | b(i));
+                case RGBFB_R5G5B5 -> rgb555((b(i) << 8) | b(i + 1));
+                case RGBFB_R5G5B5PC -> rgb555((b(i + 1) << 8) | b(i));
+                case RGBFB_B5G6R5PC -> bgr565((b(i + 1) << 8) | b(i));
+                case RGBFB_B5G5R5PC -> bgr555((b(i + 1) << 8) | b(i));
+                default -> 0;
+            };
+        }
+    }
+
+    /** Copies what the board shows now into {@code p}. */
+    public void capture(Picture p) {
+        p.shown = shown && width > 0 && height > 0;
+        p.displayOn = displayOn;
+        p.format = format;
+        p.width = width;
+        p.height = height;
+        p.bytesPerRow = bytesPerRow;
+        p.base = offset + panY * bytesPerRow + panX * bytesPerPixel(format);
+        p.vram = vram;
+        System.arraycopy(palette, 0, p.palette, 0, palette.length);
+        p.spriteOn = spriteOn;
+        if (spriteOn) {
+            p.spriteX = spriteX;
+            p.spriteY = spriteY;
+            p.spriteW = spriteW;
+            p.spriteH = spriteH;
+            System.arraycopy(spriteData, 0, p.spriteData, 0, spriteData.length);
+            System.arraycopy(spriteColors, 0, p.spriteColors, 0, spriteColors.length);
+        }
+    }
+
+    /** Converts what the board shows now (see {@link Picture#render}). */
     public void render(int[] out, int stride) {
-        if (!displayOn) {
-            for (int y = 0; y < height; y++) java.util.Arrays.fill(out, y * stride, y * stride + width, 0);
-            return;
-        }
-        int bpp = bytesPerPixel(format);
-        int base = offset + panY * bytesPerRow + panX * bpp;
-        for (int y = 0; y < height; y++) {
-            int src = base + y * bytesPerRow;
-            int dst = y * stride;
-            for (int x = 0; x < width; x++, src += bpp) {
-                out[dst + x] = (src >= 0 && src + bpp <= vram.length) ? pixel(src) : 0;
-            }
-        }
-        if (spriteOn) drawSprite(out, stride);
-    }
-
-    private void drawSprite(int[] out, int stride) {
-        for (int y = 0; y < spriteH; y++) {
-            int sy = spriteY + y;
-            if (sy < 0 || sy >= height) continue;
-            for (int x = 0; x < spriteW; x++) {
-                int sx = spriteX + x;
-                int v = spriteData[y * SPRITE_MAX + x];
-                if (v != 0 && sx >= 0 && sx < width) out[sy * stride + sx] = spriteColors[v];
-            }
-        }
-    }
-
-    private int b(int i) {
-        return vram[i] & 0xFF;
-    }
-
-    private int pixel(int i) {
-        return switch (format) {
-            case RGBFB_CLUT -> palette[b(i)];
-            case RGBFB_R8G8B8 -> rgb(b(i), b(i + 1), b(i + 2));
-            case RGBFB_B8G8R8 -> rgb(b(i + 2), b(i + 1), b(i));
-            case RGBFB_A8R8G8B8 -> rgb(b(i + 1), b(i + 2), b(i + 3));
-            case RGBFB_A8B8G8R8 -> rgb(b(i + 3), b(i + 2), b(i + 1));
-            case RGBFB_R8G8B8A8 -> rgb(b(i), b(i + 1), b(i + 2));
-            case RGBFB_B8G8R8A8 -> rgb(b(i + 2), b(i + 1), b(i));
-            case RGBFB_R5G6B5 -> rgb565((b(i) << 8) | b(i + 1));
-            case RGBFB_R5G6B5PC -> rgb565((b(i + 1) << 8) | b(i));
-            case RGBFB_R5G5B5 -> rgb555((b(i) << 8) | b(i + 1));
-            case RGBFB_R5G5B5PC -> rgb555((b(i + 1) << 8) | b(i));
-            case RGBFB_B5G6R5PC -> bgr565((b(i + 1) << 8) | b(i));
-            case RGBFB_B5G5R5PC -> bgr555((b(i + 1) << 8) | b(i));
-            default -> 0;
-        };
+        Picture p = new Picture();
+        capture(p);
+        p.render(out, stride);
     }
 
     private static int rgb(int r, int g, int b) {

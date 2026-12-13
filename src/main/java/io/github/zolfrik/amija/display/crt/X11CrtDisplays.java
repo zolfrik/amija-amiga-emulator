@@ -271,7 +271,7 @@ final class X11CrtDisplays implements CrtDisplays {
             }
             int[] screen;
             try {
-                screen = Xrandr.screenSize(dpy);
+                screen = Xrandr.screenSize(dpy, root);
             } catch (Throwable t) {
                 return -1;
             }
@@ -341,7 +341,7 @@ final class X11CrtDisplays implements CrtDisplays {
                     s.outputs());
             int[] now;
             try {
-                now = Xrandr.screenSize(dpy);
+                now = Xrandr.screenSize(dpy, root);
             } catch (Throwable t) {
                 return r;
             }

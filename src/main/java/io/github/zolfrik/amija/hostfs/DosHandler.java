@@ -162,11 +162,14 @@ public final class DosHandler {
         final boolean writable;
         /** The host file is open for writing. */
         boolean upgraded;
+        /** Opened as a new file or from an exclusive lock: nobody else may use the object. */
+        boolean exclusive;
 
-        OpenFile(String path, FsSource.FsFile file, boolean writable) {
+        OpenFile(String path, FsSource.FsFile file, boolean writable, boolean exclusive) {
             this.path = path;
             this.file = file;
             this.writable = writable;
+            this.exclusive = exclusive;
         }
     }
 
@@ -293,6 +296,7 @@ public final class DosHandler {
             out.writeUTF(e.getValue().path);
             out.writeLong(e.getValue().pos);
             out.writeBoolean(e.getValue().upgraded);
+            out.writeBoolean(e.getValue().exclusive);
             out.writeInt(e.getValue().generation);
         }
     }
@@ -353,9 +357,10 @@ public final class DosHandler {
         int nf = in.readInt();
         for (int i = 0; i < nf; i++) {
             int id = in.readInt();
-            OpenFile f = new OpenFile(in.readUTF(), null, !removable && !source.readOnly());
+            OpenFile f = new OpenFile(in.readUTF(), null, !removable && !source.readOnly(), false);
             f.pos = in.readLong();
             f.upgraded = in.readBoolean();
+            f.exclusive = in.readBoolean();
             f.generation = in.readInt();
             files.put(id, f);
         }
@@ -673,14 +678,23 @@ public final class DosHandler {
                 case Dos.ACTION_INFO -> info(arg(mem, packet, 2) << 2);
                 case Dos.ACTION_CURRENT_VOLUME -> new Reply(volumeNode >>> 2, 0);
                 case Dos.ACTION_RENAME_DISK -> renameDisk(packet);
-                case Dos.ACTION_IS_FILESYSTEM, Dos.ACTION_FLUSH, Dos.ACTION_INHIBIT,
-                     Dos.ACTION_CHANGE_MODE -> new Reply(Dos.DOSTRUE, 0);
+                case Dos.ACTION_CHANGE_MODE -> changeMode(packet);
+                case Dos.ACTION_IS_FILESYSTEM, Dos.ACTION_FLUSH, Dos.ACTION_INHIBIT ->
+                        new Reply(Dos.DOSTRUE, 0);
                 case Dos.ACTION_MORE_CACHE -> new Reply(Dos.DOSTRUE, 5);
                 default -> new Reply(Dos.DOSFALSE, Dos.ERROR_ACTION_NOT_KNOWN);
             };
         } catch (FsException e) {
-            return new Reply(Dos.DOSFALSE, e.dosError());
+            return new Reply(failure(type), e.dosError());
         }
+    }
+
+    /** The first result of a failed packet: the ones that return a count or a position use -1. */
+    private static int failure(int type) {
+        return switch (type) {
+            case Dos.ACTION_READ, Dos.ACTION_WRITE, Dos.ACTION_SEEK, Dos.ACTION_SET_FILE_SIZE -> -1;
+            default -> Dos.DOSFALSE;
+        };
     }
 
     // ------------------------------------------------------------------------------------
@@ -756,7 +770,10 @@ public final class DosHandler {
         return new String[] { dir, last };
     }
 
-    private Step newLock(String path, int access) {
+    /** A new lock on {@code path}, refused when the drive is empty or the object is in use. */
+    private Step newLock(String path, int access) throws FsException {
+        src();
+        checkFree(path, access == Dos.EXCLUSIVE_LOCK);
         int addr = allocLock();
         if (addr == 0) return new Reply(Dos.DOSFALSE, Dos.ERROR_NO_FREE_STORE);
         mem.writeLong(addr, 0);                 // fl_Link
@@ -776,6 +793,56 @@ public final class DosHandler {
             if (f.path.equals(path)) return true;
         }
         return false;
+    }
+
+    /**
+     * Fails with {@code ERROR_OBJECT_IN_USE} when the object cannot be taken: shared use needs
+     * that nobody holds it exclusively, exclusive use that nobody holds it at all.
+     */
+    private void checkFree(String path, boolean exclusive) throws FsException {
+        for (Lock l : locks.values()) {
+            if (l.generation == generation && l.path.equals(path)
+                    && (exclusive || l.access == Dos.EXCLUSIVE_LOCK)) {
+                throw new FsException(Dos.ERROR_OBJECT_IN_USE);
+            }
+        }
+        for (OpenFile f : files.values()) {
+            if (f.generation == generation && f.path.equals(path) && (exclusive || f.exclusive)) {
+                throw new FsException(Dos.ERROR_OBJECT_IN_USE);
+            }
+        }
+    }
+
+    /** Changes a lock or an open file between shared and exclusive use. */
+    private Step changeMode(int packet) throws FsException {
+        int type = arg(mem, packet, 1);
+        int object = arg(mem, packet, 2) << 2;
+        boolean exclusive = arg(mem, packet, 3) == Dos.EXCLUSIVE_LOCK;
+        if (object == 0 || (type != Dos.CHANGE_LOCK && type != Dos.CHANGE_FH)) {
+            throw new FsException(Dos.ERROR_INVALID_LOCK);
+        }
+        if (type == Dos.CHANGE_LOCK) {
+            String path = lockPath(object >>> 2);
+            Lock held = locks.remove(object);
+            try {
+                checkFree(path, exclusive);
+                held = new Lock(path, exclusive ? Dos.EXCLUSIVE_LOCK : Dos.SHARED_LOCK, generation);
+            } finally {
+                locks.put(object, held);
+            }
+            mem.writeLong(object + 8, held.access);
+        } else {
+            int id = mem.readLong(object + 36);
+            OpenFile f = file(id);
+            files.remove(id);
+            try {
+                checkFree(f.path, exclusive);
+                f.exclusive = exclusive;
+            } finally {
+                files.put(id, f);
+            }
+        }
+        return new Reply(Dos.DOSTRUE, 0);
     }
 
     private Step locate(int packet) throws FsException {
@@ -914,6 +981,7 @@ public final class DosHandler {
             if (existing != null && existing.directory()) {
                 throw new FsException(Dos.ERROR_OBJECT_WRONG_TYPE);
             }
+            if (existing != null) checkFree(existing.path(), type == Dos.ACTION_FINDOUTPUT);
             if (type == Dos.ACTION_FINDOUTPUT || existing == null) {
                 if (existing != null && (existing.protection() & Dos.FIBF_WRITE) != 0) {
                     throw new FsException(Dos.ERROR_WRITE_PROTECTED);
@@ -926,9 +994,10 @@ public final class DosHandler {
         FsEntry e = src().stat(path);
         if (e == null) throw new FsException(Dos.ERROR_OBJECT_NOT_FOUND);
         if (e.directory()) throw new FsException(Dos.ERROR_OBJECT_WRONG_TYPE);
+        checkFree(path, false);
         FsSource.FsFile ff = src().open(path, false);
         int id = nextFile++;
-        files.put(id, newFile(path, ff, writable));
+        files.put(id, newFile(path, ff, writable, type == Dos.ACTION_FINDOUTPUT));
         mem.writeLong(fh + 36, id);   // fh_Arg1
         mem.writeLong(fh + 4, 0);     // fh_Port: not interactive
         return new Reply(Dos.DOSTRUE, 0);
@@ -943,18 +1012,20 @@ public final class DosHandler {
         if (e.directory()) throw new FsException(Dos.ERROR_OBJECT_WRONG_TYPE);
         FsSource.FsFile ff = src().open(path, false);
         int id = nextFile++;
-        files.put(id, newFile(path, ff, !src().readOnly()));
+        // The lock now belongs to the file handle, with its access: free it.
+        int addr = lockBptr << 2;
+        Lock held = locks.remove(addr);
+        if (held != null) releaseLock(addr);
+        files.put(id, newFile(path, ff, !src().readOnly(),
+                held != null && held.access == Dos.EXCLUSIVE_LOCK));
         mem.writeLong(fh + 36, id);
         mem.writeLong(fh + 4, 0);
-        // The lock now belongs to the file handle: free it.
-        int addr = lockBptr << 2;
-        if (locks.remove(addr) != null) releaseLock(addr);
         listings.remove(addr);
         return new Reply(Dos.DOSTRUE, 0);
     }
 
-    private OpenFile newFile(String path, FsSource.FsFile ff, boolean writable) {
-        OpenFile f = new OpenFile(path, ff, writable);
+    private OpenFile newFile(String path, FsSource.FsFile ff, boolean writable, boolean exclusive) {
+        OpenFile f = new OpenFile(path, ff, writable, exclusive);
         f.generation = generation;
         return f;
     }
@@ -1087,7 +1158,8 @@ public final class DosHandler {
         for (Map.Entry<Integer, OpenFile> fe : files.entrySet()) {
             OpenFile f = fe.getValue();
             if (f.path.equals(from) || f.path.startsWith(from + "/")) {
-                OpenFile g = new OpenFile(newPath + f.path.substring(from.length()), f.file, f.writable);
+                OpenFile g = new OpenFile(newPath + f.path.substring(from.length()), f.file, f.writable,
+                        f.exclusive);
                 g.pos = f.pos;
                 g.upgraded = f.upgraded;
                 g.generation = f.generation;
@@ -1102,7 +1174,7 @@ public final class DosHandler {
         String name = mem.readBstr(arg(mem, packet, 2) << 2);
         String[] dn = resolveParent(base, name);
         FsEntry d = src().createDir(dn[0], dn[1]);
-        return newLock(d.path(), Dos.EXCLUSIVE_LOCK);
+        return newLock(d.path(), Dos.SHARED_LOCK);
     }
 
     private Step setProtect(int packet) throws FsException {

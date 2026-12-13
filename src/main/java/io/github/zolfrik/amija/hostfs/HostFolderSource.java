@@ -93,12 +93,25 @@ public final class HostFolderSource implements FsSource {
         return last && (c == '.' || c == ' ');
     }
 
-    /** The host file name for an Amiga name. */
+    /**
+     * The names Windows keeps for its devices, whatever the case and the extension: a file
+     * so called would open the device instead.
+     */
+    private static final java.util.regex.Pattern DEVICE_NAME = java.util.regex.Pattern.compile(
+            "(CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|(COM|LPT)[0-9\u00B9\u00B2\u00B3]) *([.:].*)?",
+            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.DOTALL);
+
+    private static boolean isDeviceName(String name) {
+        return DEVICE_NAME.matcher(name).matches();
+    }
+
+    /** The host file name for an Amiga name; a device name has its first letter escaped. */
     static String toHost(String amiga) {
         StringBuilder sb = new StringBuilder(amiga.length() + 4);
+        boolean device = isDeviceName(amiga);
         for (int i = 0; i < amiga.length(); i++) {
             char c = amiga.charAt(i);
-            if (mustEscape(c, i == amiga.length() - 1)) {
+            if ((device && i == 0) || mustEscape(c, i == amiga.length() - 1)) {
                 sb.append('%').append(String.format("%02X", (int) c));
             } else {
                 sb.append(c);
@@ -109,6 +122,17 @@ public final class HostFolderSource implements FsSource {
 
     /** The Amiga name for a host file name. */
     static String toAmiga(String host) {
+        if (host.length() > 3 && host.charAt(0) == '%') {
+            int v = hex(host.charAt(1), host.charAt(2));
+            if (v > 0) {
+                String name = (char) v + unescape(host.substring(3));
+                if (isDeviceName(name)) return name;
+            }
+        }
+        return unescape(host);
+    }
+
+    private static String unescape(String host) {
         StringBuilder sb = new StringBuilder(host.length());
         for (int i = 0; i < host.length(); i++) {
             char c = host.charAt(i);

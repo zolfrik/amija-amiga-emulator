@@ -237,6 +237,16 @@ public final class CddaPlayer {
     }
 
     /**
+     * Stops the player and drops the sound still buffered, so that the next play starts from
+     * its own instant: for a machine reset, or a clock that jumped with a restored state.
+     */
+    public void reset() {
+        stop();
+        bufOn[0] = bufOn[1] = false;
+        stopStream();
+    }
+
+    /**
      * Pauses as a drive whose sound stops at once: the buffered sound waits for the resume
      * instead of playing out.
      */

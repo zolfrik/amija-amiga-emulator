@@ -170,6 +170,8 @@ public final class VirtualCRT {
         // Frame end: the live values the framing is built from, as they are at that instant.
         int bplcon0, diwHStartPixel, diwHStopPixel, diwVStart, diwVStop, frameCount;
         boolean evenField;
+        /** Frame end: the graphics board's picture, or null before one was shown. */
+        io.github.zolfrik.amija.hardware.custom.RtgBoard.Picture rtg;
 
         OutputItem(DeniseLineJob job) {
             this.job = job;
@@ -396,6 +398,13 @@ public final class VirtualCRT {
         it.diwVStop = agnus.getDiwVStop();
         it.evenField = agnus.getLastCompletedFrameField() == 0;
         it.frameCount = agnus.getFrameCount();
+        io.github.zolfrik.amija.hardware.custom.RtgBoard rtg = agnus.getRtgBoard();
+        if (rtg != null && rtg.shown()) {
+            if (it.rtg == null) it.rtg = new io.github.zolfrik.amija.hardware.custom.RtgBoard.Picture();
+            rtg.capture(it.rtg);
+        } else if (it.rtg != null) {
+            it.rtg.clear();
+        }
         handOver(it);
     }
 
@@ -675,8 +684,8 @@ public final class VirtualCRT {
         if (crt != null) {
             crt.submitFrame(frameBuffer, RAW_WIDTH, frameInfo, ntsc);
         }
-        io.github.zolfrik.amija.hardware.custom.RtgBoard rtg = agnus.getRtgBoard();
-        if (rtg != null && rtg.shown() && rtg.width() > 0 && rtg.height() > 0) {
+        final io.github.zolfrik.amija.hardware.custom.RtgBoard.Picture rtg = end.rtg;
+        if (rtg != null && rtg.shown()) {
             int n = rtg.width() * rtg.height();
             if (rtgBuffer.length < n) rtgBuffer = new int[n];
             rtg.render(rtgBuffer, rtg.width());
@@ -793,7 +802,7 @@ public final class VirtualCRT {
     public static final int REGRESSION_CROP_H = 285;
 
     /**
-     * The frame cropped exactly like the vAmigaTS regression dumps ({@link #REGRESSION_CROP_W}
+     * The frame cropped exactly like the regression dumps ({@link #REGRESSION_CROP_W}
      * x {@link #REGRESSION_CROP_H}, RGB), so it can be compared pixel by pixel with the suite's
      * reference images: no blanking, no overscan outside the comparison window. The crop is
      * moved {@code xOffset} pixels to the right for a reference dump taken with a horizontal

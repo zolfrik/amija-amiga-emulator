@@ -26,13 +26,10 @@ hdf amigavision   chipset=AGA companion=AmigaVision-Saves.hdf   # saves volume n
 hdf agsretroarch* chipset=AGA                                   # Amiga Game Selector, RetroArch edition
 
 # Unofficial conversions on their own hard disk image that ask for a fast processor: an A1200
-# with a 68030 and 8 MB of Fast RAM. Backed by vAmigats/aga/UnofficialHdfTest, the image against
-# the oracle with the same machine.
+# with a 68030 and 8 MB of Fast RAM.
 hdf shinobiaga* chipset=AGA cpu=68030 fastram=8192   # Shinobi AGA (fan conversion, 2026)
 
 # CD32 discs made for an expanded CD32 (cd: the disc's ISO 9660 volume identifier). The
-# CD32 itself stays fixed; the entry adds the Fast RAM board and an accelerator. Backed by
-# vAmigats/cd32/Cd32ExpandedGamesTest, the disc against the oracle with the same board, and with
-# a 68030 by Cd32Expanded030GamesTest.
+# CD32 itself stays fixed; the entry adds the Fast RAM board and an accelerator.
 cd loom fastram=8192 cpu=68030   # Loom CD32 (fan port, 2026): 8 MB of Fast RAM, a 68030 recommended
 cd zak  fastram=8192 cpu=68030   # Zak McKracken CD32 (fan port, 2026): 8 MB of Fast RAM, a 68030 recommended
