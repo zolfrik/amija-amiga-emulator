@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.10.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.9.0...v0.10.0) - 2026-12-13
+## [0.10.0](https://github.com/zolfrik/amija-amiga-emulator/compare/v0.9.0...v0.10.0) - 2026-12-14
 
 ### Added
 
